@@ -1,70 +1,184 @@
-# LION: AI tools for learned tomographic reconstruction
+# LION: Learned Iterative Optimization Networks
 <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
-[![All Contributors](https://img.shields.io/badge/all_contributors-12-orange.svg?style=flat-square)](#contributors-)
+[![All Contributors](https://img.shields.io/badge/all_contributors-13-orange.svg?style=flat-square)](#contributors-)
 <!-- ALL-CONTRIBUTORS-BADGE:END -->
+[![PyTorch](https://img.shields.io/badge/PyTorch-%23EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Docs](https://img.shields.io/badge/docs-online-blue)](https://cambridgecia.github.io/LION/)
+[![Code Style](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
-University of Cambridge Computational Image Analysis (CIA) groups AI tools for tomographic reconstruction, LION (Learned Iterative Optimization Networks)
+LION is a PyTorch library for learned reconstruction in tomography and other
+inverse problems, made for research by the Cambridge Image Analysis (CIA) group
+at the University of Cambridge. It stays close to plain torch: models are torch
+modules, operators are functions of torch tensors, solvers are torch training
+loops, and any piece can be your own. Around that, it keeps what research
+needs to be repeated and compared:
 
-The library is a place to gather and provide resources for Computed Tomography reconstruction using machine learning tools. It contains data dowloading and pre-processing, torch `DataSet` classes for the existing data, and `Experiments` class with implementation of default realistic experiments, several data-driven methods and models, and features to enhance reproduciblity. 
+- **experiments**: the geometry, noise and data of a problem, the same for
+  every method;
+- **records** saved with every model: the data it saw, how it was trained, the
+  software it ran on, so it can be trained again or checked;
+- **evaluation and comparison** of methods on the same test data, with checks
+  that the comparison is fair, and the tables and figures a paper needs;
+- **publishing** a trained model as a package anyone can load, test or train
+  again.
 
+**Documentation: https://cambridgecia.github.io/LION/** (tutorials, the
+methods in LION, the API reference).
 
-**WARNING** Building in progress. This is a tool in development in very early stages. 
-Many things are bound to fail and many more are bound to change. If you want to help with development, send an email to Ander Biguri and/or open and issue or a discussion. 
+LION is approaching its first release (v1.0); until then its API may change.
 
-Install: 
+## Install
 
-```
+```bash
 git clone https://github.com/CambridgeCIA/LION.git
 cd LION
-git submodule update --init --recursive
-conda env create --file=env.yml
+conda env create --file=env_base.yml --name=lion   # or another name
 conda activate lion
 pip install .
 ```
-If you would like to contribute to the development of LION, you can replace the last line of the above set of commands by
-```
-pip install -e .
-```
-to make the installation editable (i.e. changes you make to the source will be visible when you restart the REPL or start a new Python process).
 
-Optional, if you want pre-commits. 
-Install pre commits for auto-formating your commits.
-Highly suggested if you want reproducibility, this will auto-save changes in your conda enviroments and will update your conda enviroment when pulling
+With mamba, use `mamba env create --file=env_base.yml --name=lion` and `mamba activate lion` instead.
 
+This installs the latest code (`main`). For a release, check out its tag before installing, e.g. `git checkout v0.3.0` (releases and their changes: [CHANGELOG.md](CHANGELOG.md)).
+
+Everything compiled, torch included, comes from conda (`env_base.yml`), so all of it uses the same C++ runtime. Don't install torch with pip on top: a pip torch loads the system's C++ runtime, and conda's libraries (scipy, ...) then fail with `CXXABI_... not found` on machines with an older system. Create the environment fresh from `env_base.yml` rather than updating an old one.
+
+- **CUDA version**: set by `cuda-version` in `env_base.yml` (12.9). Any CUDA 12 driver runs it (`nvidia-smi` shows the driver's CUDA version).
+- **No GPU on the machine where you create the environment** (e.g. a login node): conda cannot see a CUDA driver and refuses `pytorch-gpu`. Tell it which CUDA to assume: `CONDA_OVERRIDE_CUDA=12.9 conda env create --file=env_base.yml --name=lion`.
+
+**CT backends.** LION computes CT projections with [TIGRE](https://github.com/CERN/TIGRE) (3.3.3), which `pip install .` installs on Linux (x86-64, and ARM64 such as Grace Hopper) and Windows x86-64 from TIGRE's prebuilt wheels: they include the CUDA runtime, so an NVIDIA driver is all they need. Elsewhere, build TIGRE from source with the CUDA toolkit (`nvcc`); it isn't on PyPI (`pip install tigre` installs another package):
+
+```bash
+pip install "tigre @ git+https://github.com/CERN/TIGRE.git@v3.3.3"
 ```
-conda activate lion
-pip install pre-commit
+
+Records say which backend made a result, and loading uses it again. TIGRE's own algorithms run on LION's data with `tigre_algorithm`, e.g. `tigre_algorithm("ossart", sino, geometry, niter=50)` (from `LION.operators.ct`).
+
+### Optional: the tomosipo/ASTRA backend
+
+LION can also compute CT projections with [tomosipo](https://github.com/ahendriksen/tomosipo) and [ASTRA](https://github.com/astra-toolbox/astra-toolbox), e.g. to reproduce results made with LION 0.2 (which used them). They are not installed by default, and LION doesn't maintain them: tomosipo and ts_algorithms have had no release for a while, so this backend may break with newer packages, and TIGRE is the one LION is tested and developed with. To install it, in LION's environment:
+
+```bash
+conda install -c astra-toolbox -c conda-forge "astra-toolbox>=2.3.1"   # Linux and Windows x86-64 only
+pip install "pip<=25.2"   # tomosipo and ts_algorithms use `setup.py install`, which pip 25.3 dropped
+pip install ".[tomosipo]"
+```
+
+Then choose it per geometry or operator:
+
+```python
+geometry.backend = "tomosipo"   # "tigre" by default; or CTProjectionOp(geometry, backend="tomosipo")
+```
+
+To develop LION, install it editable with the development tools, and the pre-commit hooks (Black formatting):
+
+```bash
+pip install -e ".[dev]"
 pre-commit install --hook-type pre-commit --hook-type post-merge
 ```
 
-## Datasets
+## A first training
 
-Currently there are several DataSets supported by LION. LION automatically knows where these are, but currently it only works for people working on the servers of CMS at University of Cambridge. To make it work in somewhere else, you just want to change LION/utils/paths.py line 7 `LION_DATA_PATH = pathlib.Path("/store/LION/datasets/")` to the actual location in your system. We are working on figuring out how to make LION flexible at install. 
+```python
+import torch
+from torch.utils.data import DataLoader
 
-NOTE: If you are part of CIA at DAMTP, you already have access to these datasets and you don't need to follow any instruction to dowload them.
+from LION.experiments import ct_experiments
+from LION.models.post_processing.FBPConvNet import FBPConvNet
+from LION.optimizers.SupervisedSolver import SupervisedSolver
 
-The supported Datasets are `2DeteCT`, `LIDC-IDRI`, 
+# the problem: low-dose CT of LIDC-IDRI slices (geometry, noise, data)
+experiment = ct_experiments.LowDoseCTRecon()
+training_loader = DataLoader(experiment.get_dataset("train"), batch_size=4, shuffle=True)
 
-[Read more about them here](LION/data_loaders/README.md)
+# a model, made from the problem's geometry, and a torch optimizer and loss
+model = FBPConvNet(experiment.operator_params)
+optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 
-## Models/Methods
+solver = SupervisedSolver(model, optimizer, torch.nn.MSELoss())
+solver.set_training(training_loader)
+solver.set_saving("results/fbpconvnet", "FBPConvNet")
+solver.train(100)
+solver.save_final_results()  # the weights, and the records to train it again
+```
 
-LION supports all types of data-driven methods for CT reconstructions. They can, as a general taxonomy, be described as:
+Then evaluate and compare it (`LION.evaluation`), reconstruct with it (`LION.reconstructors`) or publish it (`LION.package`): the [tutorials](https://cambridgecia.github.io/LION/tutorials/index.html) go through each, and [`scripts/example_scripts`](scripts/example_scripts) has complete scripts, one feature each.
 
-- Post-Processing methods: a "denoising" network. Takes a noisy recon and cleans it.
-- Iterative Unrolled methods: Uses the operator to imitate iterative recon algorithms, but has learned parts.
-- Learned regularizer: Explicitly learned regularization functions.
-- Plug-and-Play (PnP): Implicit learned regularization, a regularization optimization step is learned, rather than an explicit one. 
+## Data and results
 
-Folders for each of these exist in `LION/models`. An extra folder for standard `CNNs` is also available. 
+LION finds datasets in `LION_DATA_PATH`; set it, e.g. in your `.bashrc`: `export LION_DATA_PATH=/path/to/Datasets`. The supported datasets are LIDC-IDRI and 2DeteCT: [how to download and prepare them](https://cambridgecia.github.io/LION/datasets.html).
 
-[Read more about which models are available in each class here](LION/models/README.md)
+`LION_RESULTS_PATH` (optional) is where results go when no folder is given. Paths inside either folder are written relative to it in LION's saved files, so the files mean the same on any machine.
 
-[Read more about which papers are implemented in LION here](papers_in_LION.md)
+NOTE: In CIA at DAMTP, the datasets are already there: `export LION_DATA_PATH=/store/cia-lion/datasets`, and set `LION_RESULTS_PATH` to your own user folder.
 
-## Developers:
-Read `developers.md`
+## Choosing a GPU
 
+LION uses the GPU if there is one. Set another once, at the top of your script, and LION uses it wherever no device is given (solvers, loading models, datasets, noise simulation):
+
+```python
+import torch
+torch.cuda.set_device(2)            # or: torch.set_default_device("cuda:2")
+```
+
+On machines with several GPUs where only one may be used, the most robust option is to make only that GPU visible to the process, so nothing (LION, PyTorch or ASTRA) can use another: `CUDA_VISIBLE_DEVICES=2 python my_script.py`.
+
+## What is where
+
+| Folder | What it has |
+|---|---|
+| `LION/operators/` | Forward operators: `ct/` (the CT geometry and projector, noise, FDK, SIRT, TV), `pcm/` (photocurrent mapping), wavelets, ... |
+| `LION/data_loaders/` | Datasets (LIDC-IDRI, 2DeteCT) and their records |
+| `LION/experiments/` | Experiments: a problem's geometry, noise and data |
+| `LION/models/` | Models, by kind: post-processing, unrolled, learned FBP, CNNs and denoisers, PnP, learned regularisers |
+| `LION/optimizers/` | Solvers: supervised, self-supervised, denoiser and adversarial training |
+| `LION/reconstructors/` | Reconstructing with trained models: forward, PnP, learned regulariser |
+| `LION/classical_algorithms/` | Conjugate gradient, FISTA, SPGL1, for any operator |
+| `LION/evaluation/`, `LION/metrics/` | Evaluation and comparison; PSNR, SSIM, HaarPSI |
+| `LION/losses/` | Losses and penalties on models |
+| `LION/package.py` | Publishing and loading trained models |
+| `demos/` | The tutorials |
+| `scripts/` | Example scripts, and scripts that reproduce papers |
+| `docs/` | The documentation site |
+
+Which methods LION has, and their papers: [Methods in LION](https://cambridgecia.github.io/LION/methods.html). How models record their making, and how to make them again: [Records](https://cambridgecia.github.io/LION/records.html).
+
+## Not only CT
+
+LION's general code uses general words, as an operator can be anything. For CT, they mean:
+
+| LION says | In CT |
+|---|---|
+| `operator_params` (an `OperatorParameters`) | the geometry (`Geometry`) |
+| the operator (`Operator`, `operator_params.make_operator()`) | the projector (`CTProjectionOp`) |
+| domain (`op.domain_shape`) | the image (`geometry.image_shape`) |
+| range (`op.range_shape`), measurements | the sinogram |
+| the operator's default reconstruction | FDK |
+
+So a CT model is made from its geometry, e.g. `LPD(geometry)`, and a solver takes `operator_params=geometry`. [More about operators](LION/operators/_README.rst); [a tutorial with another operator](https://cambridgecia.github.io/LION/tutorials/d14_beyond_ct.html).
+
+## Contributing
+
+Read the [developer guide](https://cambridgecia.github.io/LION/developers.html) for how LION is built and what a new model, solver or operator needs, and the [contributor guide](contributor-guide.md) for the conventions the code follows. Run the tests with `pytest pytests/`; tests that need CUDA, tomosipo/ASTRA (`.[tomosipo]`) or TIGRE are skipped on machines without them, and the same tests run on every pull request.
+
+## Citing LION
+
+A paper is to come; until then, please cite the repository:
+
+```bibtex
+@software{LION,
+  title  = {{LION}: Learned Iterative Optimization Networks},
+  author = {Biguri, Ander and Shoebridge, Charlie and Runkel, Christina and Vu, Thanh Trung and Valat, Emilien and Sherry, Ferdia and Tan, Hong Ye and Sainz Bear, Andrea and Kiss, Maximilian B.},
+  url    = {https://github.com/CambridgeCIA/LION},
+}
+```
+
+and the papers of the methods you use (`Model.cite()`).
+GitHub's "Cite this repository" button gives the same, from `CITATION.cff`.
+
+## Licence
+
+LION is released under the GNU General Public License v3 (GPL-3), see [LICENSE.txt](LICENSE.txt). Its optional tomosipo backend, [ASTRA](https://github.com/astra-toolbox/astra-toolbox) and [tomosipo](https://github.com/ahendriksen/tomosipo), is GPL-3 too.
 
 ## Contributors
 
@@ -88,16 +202,10 @@ Read `developers.md`
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/cshoebridge"><img src="https://avatars.githubusercontent.com/u/74095041?v=4?s=100" width="100px;" alt="Charlie Shoebridge"/><br /><sub><b>Charlie Shoebridge</b></sub></a><br /><a href="https://github.com/CambridgeCIA/LION/commits?author=cshoebridge" title="Code">💻</a> <a href="#design-cshoebridge" title="Design">🎨</a> <a href="#ideas-cshoebridge" title="Ideas, Planning, & Feedback">🤔</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/AndreaSainz"><img src="https://avatars.githubusercontent.com/u/185353475?v=4?s=100" width="100px;" alt="Andrea Sainz Bear"/><br /><sub><b>Andrea Sainz Bear</b></sub></a><br /><a href="https://github.com/CambridgeCIA/LION/commits?author=AndreaSainz" title="Code">💻</a> <a href="https://github.com/CambridgeCIA/LION/issues?q=author%3AAndreaSainz" title="Bug reports">🐛</a> <a href="#research-AndreaSainz" title="Research">🔬</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/trung-vt"><img src="https://avatars.githubusercontent.com/u/65380717?v=4?s=100" width="100px;" alt="Thanh Trung Vu"/><br /><sub><b>Thanh Trung Vu</b></sub></a><br /><a href="https://github.com/CambridgeCIA/LION/commits?author=trung-vt" title="Code">💻</a> <a href="https://github.com/CambridgeCIA/LION/issues?q=author%3Atrung-vt" title="Bug reports">🐛</a> <a href="#research-trung-vt" title="Research">🔬</a> <a href="#design-trung-vt" title="Design">🎨</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/cslht"><img src="https://avatars.githubusercontent.com/u/263871389?v=4?s=100" width="100px;" alt="cslht"/><br /><sub><b>cslht</b></sub></a><br /><a href="https://github.com/CambridgeCIA/LION/commits?author=cslht" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>
-
-<!-- markdownlint-restore -->
-<!-- prettier-ignore-end -->
-
-<!-- ALL-CONTRIBUTORS-LIST:END -->
-<!-- prettier-ignore-start -->
-<!-- markdownlint-disable -->
 
 <!-- markdownlint-restore -->
 <!-- prettier-ignore-end -->

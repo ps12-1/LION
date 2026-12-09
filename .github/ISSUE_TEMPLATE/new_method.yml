@@ -1,0 +1,58 @@
+name: New method
+description: Propose a reconstruction method from a paper (see the list in #408).
+title: "New method: "
+labels: ["area: methods"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A method in LION is up to three pieces, each usable without the others: a **model** (the network), a **solver** (how a model is trained) and a **reconstructor** (how a trained model reconstructs). The [developer guide](https://cat-imaging.github.io/LION/developers.html) says what each needs, and the [contributor guide](https://github.com/cat-imaging/LION/blob/main/contributor-guide.md) has the rules. We agree the design here before the code.
+  - type: input
+    id: paper
+    attributes:
+      label: Paper
+      description: A link to the paper (arXiv, DOI).
+    validations:
+      required: true
+  - type: input
+    id: code
+    attributes:
+      label: The authors' code, and its licence
+      description: The method follows the paper and the authors' code, so we need both.
+    validations:
+      required: true
+  - type: checkboxes
+    id: pieces
+    attributes:
+      label: Which pieces it adds
+      options:
+        - label: a model
+        - label: a solver
+        - label: a reconstructor
+  - type: textarea
+    id: model
+    attributes:
+      label: The model
+      description: If it adds one. The network, its settings, what it takes (images or sinograms), and whether it supports 3D.
+  - type: textarea
+    id: solver
+    attributes:
+      label: The solver
+      description: If it adds one. The training (loss, data it needs), and which models it can train.
+  - type: textarea
+    id: reconstructor
+    attributes:
+      label: The reconstructor
+      description: If it adds one. The algorithm, and which models it uses.
+  - type: textarea
+    id: existing
+    attributes:
+      label: What it uses from LION
+      description: Existing models, solvers, reconstructors or operators it builds on.
+  - type: checkboxes
+    id: author
+    attributes:
+      label: Who implements it
+      options:
+        - label: I am an author of the paper
+        - label: I will write the code

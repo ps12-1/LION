@@ -1,0 +1,313 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri, Thanh Trung (Troy) Vu
+# =============================================================================
+"""CT tools, the CT projection operator and FDK/FBP.
+
+Tests marked ``tomosipo`` need tomosipo/astra with CUDA, and those marked
+``tigre`` TIGRE with CUDA; they are skipped otherwise.
+"""
+
+import copy
+
+import numpy as np
+import pytest
+import torch
+
+from LION.operators.ct import CTProjectionOp, fdk
+from LION.operators.ct.ct_geometry import Geometry
+from LION.operators.ct.ct_utils import (
+    DEFAULT_MASS_ATTENUATION,
+    WATER_MASS_ATTENUATION,
+    from_HU_to_density,
+    from_HU_to_mu,
+    sinogram_add_noise,
+)
+from pytests.helpers import dotproduct_adjointness_test
+
+# --------------------------------------------------------------------------
+# Noise
+
+
+@pytest.fixture
+def clean_sino():
+    torch.manual_seed(0)
+    return 2.0 * torch.rand(1, 30, 40)
+
+
+def test_less_noise_with_more_photons(clean_sino, deterministic_noise):
+    torch.manual_seed(1)
+    low = sinogram_add_noise(clean_sino, I0=1e3, sigma=0)
+    high = sinogram_add_noise(clean_sino, I0=1e6, sigma=0)
+    assert (high - clean_sino).abs().mean() < (low - clean_sino).abs().mean()
+
+    sino = torch.zeros(1, 9, 9)
+    sino[0, 4, 4] = 1.0  # one bright detector pixel in one projection
+    noisy = sinogram_add_noise(sino, I0=1e4, sigma=0, sigma_blur=1.0, model="relative")
+    assert noisy[0, 4, 3] > 1e-3  # neighbouring detector pixel, same angle
+    assert noisy[0, 3, 4] < 1e-5  # not the neighbouring angle (float32 rounding)
+
+
+@pytest.fixture
+def deterministic_noise(monkeypatch):
+    """No random counts: Poisson returns its mean, electronic noise is zero,
+    so only the cross-talk blur and the scaling of the line integrals remain."""
+    monkeypatch.setattr(torch, "poisson", lambda x: x.clone())
+    monkeypatch.setattr(torch, "randn", lambda *shape, **kw: torch.zeros(*shape, **kw))
+
+
+@pytest.mark.parametrize("model", ["relative", "physical"])
+def test_noise_free_limit_returns_the_sinogram(deterministic_noise, model):
+    """Without random counts, both models give back the clean line integrals
+    (so the physical scaling converts to attenuation and back consistently)."""
+    torch.manual_seed(0)
+    sino = 300 * torch.rand(2, 1, 20, 30)  # density line integrals, g/cm^3 * mm
+    noisy = sinogram_add_noise(sino, I0=1e6, sigma=0, sigma_blur=1e-3, model=model)
+    torch.testing.assert_close(noisy, sino, rtol=1e-3, atol=1e-2)
+
+
+def test_physical_noise_grows_with_the_object():
+    """Physical model: std of the line integral ~ 1 / (k sqrt(I0 exp(-k p))),
+    k = mu/rho * 0.1 cm/mm; thicker objects transmit fewer photons."""
+    torch.manual_seed(0)
+    k = DEFAULT_MASS_ATTENUATION * 0.1  # water at 80 keV
+    stds = []
+    for p in (100.0, 300.0):  # ~10 and ~30 cm of water
+        sino = torch.full((1, 200, 400), p)
+        noisy = sinogram_add_noise(
+            sino,
+            I0=1e5,
+            sigma=0,
+            sigma_blur=1e-3,
+            model="physical",
+        )
+        expected = 1 / (k * np.sqrt(1e5 * np.exp(-k * p)))
+        assert (noisy - sino).std().item() == pytest.approx(expected, rel=0.1)
+        stds.append((noisy - sino).std().item())
+    assert stds[1] > 3 * stds[0]
+
+    # A ray through ~60 cm of water at I0 = 1e4 gets ~0 photons. LION's old rule
+    # (signal <= 0 -> 1e-6) reads it as log(I0) + 13.8 attenuation; with
+    # min_counts it reads as at most log(I0 / min_counts).
+    torch.manual_seed(0)
+    k = DEFAULT_MASS_ATTENUATION * 0.1
+    sino = torch.full((1, 50, 60), 700.0)  # transmission ~ 2e-6
+    old = sinogram_add_noise(sino, I0=1e4, sigma=5, min_counts=None)
+    floored = sinogram_add_noise(sino, I0=1e4, sigma=5)  # default: 1 photon
+    assert old.max().item() * k == pytest.approx(np.log(1e4) + np.log(1e6), rel=1e-3)
+    assert floored.max().item() * k <= np.log(1e4) + 1e-4
+    assert floored.min().item() >= 0
+
+
+def test_photon_counting_gives_integer_counts_without_electronic_noise():
+    """Photon counting: the counts are Poisson integers >= 0 (no electronic
+    noise, no cross-talk), so I0 * exp(-p / s) of the output is an integer and
+    the variance is 1 / (I0 T) with no electronic term."""
+    torch.manual_seed(0)
+    k = DEFAULT_MASS_ATTENUATION * 0.1
+    p = torch.full((1, 400, 300), 150.0)  # ~15 cm of water: T ~ 0.06
+    kwargs = dict(I0=2000, sigma=50, sigma_blur=2.0)  # sigma and blur unused
+    counts = 2000 * torch.exp(
+        -k * sinogram_add_noise(p, detector="photon_counting", **kwargs).double()
+    )
+    torch.testing.assert_close(counts, counts.round(), rtol=0, atol=1e-6 * 2000)
+    T = float(np.exp(-k * 150))
+    expected_var = 1 / (k**2 * 2000 * T)
+    noisy = sinogram_add_noise(p, detector="photon_counting", **kwargs)
+    assert noisy.var().item() == pytest.approx(expected_var, rel=0.05)
+    # the energy-integrating detector adds the electronic noise (sigma = 50)
+    ei = sinogram_add_noise(p, **kwargs)
+    assert ei.var().item() > 1.5 * expected_var
+
+
+def test_hu_to_density_and_mu():
+    hu = np.array([-1000.0, 0.0, 500.0])
+    density = from_HU_to_density(hu)
+    np.testing.assert_allclose(density, [0.0012, 1.0137, 1.52], atol=1e-4)
+    # without an energy, from_HU_to_mu keeps returning the density (old behaviour)
+    np.testing.assert_allclose(from_HU_to_mu(hu), density)
+    # with mu/rho: mu in 1/mm; water at 60 keV ~ 0.021 /mm
+    mu = from_HU_to_mu(hu, WATER_MASS_ATTENUATION[60])
+    np.testing.assert_allclose(mu, density * WATER_MASS_ATTENUATION[60] * 0.1)
+    assert mu[1] == pytest.approx(0.0209, abs=1e-4)
+
+
+# --------------------------------------------------------------------------
+# HU conversions
+
+HU = [-1000, -950, -800, -750, -400, -150, -50, 0, 100, 150, 200, 300, 500]
+
+
+# --------------------------------------------------------------------------
+# CTProjectionOp
+
+
+BACKENDS = [
+    pytest.param("tigre", marks=pytest.mark.tigre),
+    pytest.param("tomosipo", marks=pytest.mark.tomosipo),
+]
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_ct_op_adjointness(backend):
+    """Test CT operator adjoint property."""
+    geometry = Geometry.default_parameters()
+    operator = CTProjectionOp(geometry, backend=backend)
+
+    # Check the default operator shapes
+    assert operator.domain_shape == (1, 512, 512)
+    assert operator.range_shape == (1, 360, 900)
+
+    test_volume = torch.rand(*operator.domain_shape)
+    test_projection = torch.rand(*operator.range_shape)
+    # Note: both backprojections are not exactly the projection's adjoint
+    # (1-2% on this geometry), so we use looser tolerances here.
+    dotproduct_adjointness_test(
+        operator,
+        test_volume,
+        test_projection,
+        relative_tolerance=1e-1,
+        absolute_tolerance=1e-1,
+    )
+
+
+# --------------------------------------------------------------------------
+# FDK / FBP
+
+
+def test_parker_weights_count_each_ray_once():
+    """Parker weights (TIGRE's) are between 0 and 1, and on a short fan-beam
+    scan each detector column's weights, times the angular step, add up to pi:
+    every ray counts once."""
+    from LION.operators.ct.fdk import _parker_weights
+
+    n_u, du, dsd = 128, 0.8, 1536.0
+    delta = np.arctan((n_u / 2 - 0.5) * du / dsd)  # half the fan angle
+    for extra in (0.0, 0.3):
+        angles = np.linspace(0, np.pi + 2 * delta + extra + 1e-9, 2000)
+        w = _parker_weights(angles, n_u, du, dsd, 1.0)
+        assert w.shape == (2000, n_u) and np.all((w >= 0) & (w <= 1))
+        step = angles[1] - angles[0]
+        np.testing.assert_allclose(w.sum(axis=0) * step, np.pi, rtol=1e-2)
+
+
+def fan_geometry():
+    voxel = 300 / 64
+    return Geometry(
+        image_shape=[1, 64, 64],
+        image_size=[voxel, 300, 300],
+        detector_shape=[1, 128],
+        detector_size=[voxel, 900],
+        dso=575,
+        dsd=1050,
+        mode="fan",
+        angles=np.linspace(0, 2 * np.pi, 90, endpoint=False),
+    )
+
+
+def parallel_geometry():
+    geometry = Geometry.parallel_default_parameters(image_shape=[1, 64, 64])
+    geometry.angles = np.linspace(0, np.pi, 90, endpoint=False)
+    return geometry
+
+
+GEOMETRIES = [fan_geometry(), parallel_geometry()]
+GEOMETRY_IDS = ["fan", "parallel"]
+
+
+def phantom(geometry):
+    _, H, W = geometry.image_shape
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1, 1, H), torch.linspace(-1, 1, W), indexing="ij"
+    )
+    disk = ((xx**2 + yy**2) < 0.5**2).float()
+    return disk.reshape(1, 1, H, W).cuda()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=GEOMETRY_IDS)
+def test_reconstructs_both_geometries(geometry, backend):
+    x = phantom(geometry)
+    op = CTProjectionOp(copy.deepcopy(geometry), backend=backend)
+    sino = op(x[0]).unsqueeze(0)
+    recon = fdk(sino, op)
+    assert recon.shape == x.shape
+    assert torch.linalg.vector_norm(recon - x) / torch.linalg.vector_norm(x) < 0.3
+
+
+@pytest.mark.tomosipo
+@pytest.mark.parametrize("geometry", GEOMETRIES, ids=GEOMETRY_IDS)
+def test_differentiable_matches_default(geometry):
+    """With tomosipo, whose FDK steps (ts_algorithms') it checks one by one."""
+    geometry = copy.deepcopy(geometry)
+    geometry.backend = "tomosipo"
+    op = geometry.make_operator()
+    sino = op(phantom(geometry)[0]).unsqueeze(0)
+    sino = sino + 0.1 * torch.randn_like(sino)
+    for clip in (False, True):
+        torch.testing.assert_close(
+            fdk(sino.clone().requires_grad_(), op.autograd(), clip=clip).detach(),
+            fdk(sino, op, clip=clip),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+    # Unclipped, fdk(y) = c * B(F(W(y))): W the FDK weights (fan beam only), F
+    # the ramp filter, B tomosipo's backprojector, c a constant. Its autograd
+    # gradient must be W^T(F^T(c * A(x))), with A tomosipo's forward projector,
+    # so <y, grad> = c * <F(W(y)), A(x)>. <fdk(y), x> = <y, grad> is not tested:
+    # ASTRA's A and B are only approximately adjoint, and for random y and x that
+    # inner product is so small that the difference is large in relative terms.
+    from ts_algorithms.fbp import filter_sino
+    from ts_algorithms.fdk import fdk_weigh_projections
+
+    from LION.operators.ct._tomosipo import is_cone_beam
+
+    torch.manual_seed(0)
+    op = geometry.make_operator()
+    y = torch.randn(1, *op.range_shape, device="cuda", requires_grad=True)
+    x = torch.randn(1, *op.domain_shape, device="cuda")
+    Ly = fdk(y, op.autograd(), clip=False)
+    (grad,) = torch.autograd.grad(Ly, y, grad_outputs=x)
+
+    with torch.no_grad():
+        z = y[0].detach()
+        if is_cone_beam(op):
+            z = fdk_weigh_projections(op._ts, z, overwrite_y=False)
+        z = filter_sino(z, overwrite_y=False)  # F(W(y))
+        Bz = op.adjoint(z)
+        Ax = op(x[0])
+    # the constant, and a check that fdk is c * B(F(W(y)))
+    c = torch.sum(Ly[0].detach() * Bz) / torch.sum(Bz * Bz)
+    torch.testing.assert_close(Ly[0].detach(), c * Bz, rtol=1e-4, atol=1e-4)
+
+    assert grad.abs().sum() > 0
+    actual = torch.sum(y.detach().double() * grad.double())
+    expected = c.double() * torch.sum(z.double() * Ax.double())
+    scale = (
+        c.abs().double()
+        * torch.linalg.vector_norm(z.double())
+        * torch.linalg.vector_norm(Ax.double())
+    )
+    assert abs(actual - expected) <= 1e-4 * scale
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_deepfusionbp_single_view_backprojections_match_the_operator(backend):
+    """The per-angle backprojectors are built from the LION geometry: summed over
+    the angles they give the CT operator's backprojection."""
+    from LION.models.learned_fbp.DeepFusionBP import single_back_projections
+
+    geometry = fan_geometry()
+    geometry.angles = geometry.angles[::10]  # sparse view: 9 angles
+    geometry.backend = backend
+    op = geometry.make_operator()
+    sino = torch.rand(2, 1, len(geometry.angles), geometry.detector_shape[1]).cuda()
+    views = single_back_projections(geometry)(sino)  # (B, angles, H, W)
+    assert views.shape == (2, len(geometry.angles), *geometry.image_shape[1:])
+    expected = torch.stack([op.adjoint(s) for s in sino])  # (B, 1, H, W)
+    torch.testing.assert_close(
+        views.sum(dim=1, keepdim=True), expected, rtol=1e-3, atol=1e-3
+    )

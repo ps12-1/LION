@@ -1,3 +1,9 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Thanh Trung (Troy) Vu, Ander Biguri
+# =============================================================================
 """Conjugate gradient solver"""
 
 from typing import Callable
@@ -12,50 +18,40 @@ def conjugate_gradient(
     max_iter: int,
     tol: float,
 ) -> torch.Tensor:
-    """
-    Conjugate gradient solver.
-
-    Parameters
-    ----------
-    matmul_closure : Callable[[torch.Tensor], torch.Tensor]
-        A function that performs the matrix-vector multiplication.
-    d : torch.Tensor
-        The right-hand side vector.
-    x0 : torch.Tensor
-        The initial guess for the solution.
-    max_iter : int
-        Maximum number of iterations.
-    tol : float
-        Tolerance for convergence.
-
-    Returns
-    -------
-    torch.Tensor
-        The approximate solution vector.
-
-    """
+    """Solves A x = ``d`` by the conjugate gradient method, A symmetric
+    positive definite, given as ``matmul_closure(x)`` = A x. Starts from
+    ``x0``; stops after ``max_iter`` iterations or when the relative residual
+    ||d - A x|| / ||d|| is below ``tol``. Returns x."""
+    b_norm = torch.norm(d)
     x = x0.clone()
+    if b_norm == 0:
+        return torch.zeros_like(x)
+
     r = d - matmul_closure(x)
-    d = r.clone()
+    p = r.clone()  # search direction
     rr = torch.sum(r**2)
+    if torch.sqrt(rr) / b_norm < tol:
+        return x
 
     for _ in range(max_iter):
-        z = matmul_closure(d)
+        z = matmul_closure(p)
 
-        dz = torch.sum(d * z)
-        # Check for breakdown
-        if abs(dz) < 1e-14:
+        pz = torch.sum(p * z)
+        # Breakdown: p^T A p must be positive for a symmetric positive definite
+        # A. (An absolute threshold here would stop early on small residuals.)
+        if pz <= 0:
             break
-        alpha = rr / dz
-        x += alpha * d
+        alpha = rr / pz
+        x += alpha * p
         r -= alpha * z
 
-        if torch.norm(r) / torch.norm(d) < tol:
+        # Stop on the relative residual ||b - Ax|| / ||b||
+        if torch.norm(r) / b_norm < tol:
             break
 
         rr_next = torch.sum(r**2)
         beta = rr_next / rr
-        d = r + beta * d
+        p = r + beta * p
         rr = rr_next
 
     return x

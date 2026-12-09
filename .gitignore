@@ -53,3 +53,15 @@ wandb
 !scripts/angleexp/scripts/angleexp/results_comparison/*.png
 !scripts/angleexp/scripts/angleexp/results_swin/
 !scripts/angleexp/scripts/angleexp/results_swin/*.png
+
+**/results
+.DS_Store
+*.zip
+mlflow.db
+*.xml
+
+# documentation build (docs/)
+docs/_build
+docs/generated
+docs/tutorials
+docs/sg_execution_times.rst

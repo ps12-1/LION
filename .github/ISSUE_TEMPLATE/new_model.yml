@@ -1,0 +1,45 @@
+name: New trained model
+description: Offer a model you trained on one of LION's standard problems (see #431).
+title: "New model: "
+labels: ["area: models"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Models are listed with LION's own trained models, with their scores. They are not ranked. Before offering one, publish it with `LION.package.publish` and run the checks described in #431.
+  - type: input
+    id: link
+    attributes:
+      label: The published package
+      description: A link to it, e.g. on Hugging Face.
+    validations:
+      required: true
+  - type: input
+    id: problem
+    attributes:
+      label: The standard problem
+      description: The experiment it was trained and tested on.
+    validations:
+      required: true
+  - type: input
+    id: method
+    attributes:
+      label: The method, and its paper
+      description: The LION method it uses (or the code, for a `TorchModel`), and its paper if any.
+    validations:
+      required: true
+  - type: input
+    id: licence
+    attributes:
+      label: The weights' licence
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: The package loads, and its checks pass
+          required: true
+        - label: It was trained only on the problem's training data
+          required: true

@@ -1,12 +1,35 @@
-name: lion
 channels:
-  - astra-toolbox
-  # - aahendriksen
+  - conda-forge
+  - nvidia
 dependencies:
-  - astra-toolbox>=2.4
-  # - msd_pytorch>=0.10  # LION/models/CNNs/MSD_pytorch.py
-  # # msd_pytorch is an old package that doesn't support pytorch>1.8, python>3.9, astra-toolbox>2.2, etc.
-  # #  which is not ideal since we want to use newer GPUs (CUDA capabilities after sm_70)
-  # #  TODO: Rewrite the MSD_pytorch code to remove this dependency
-  - pip<=25.2  # pip 25.3 drops support for setup.py install which is used to install tomosipo and ts_algorithms from source 
+  - cuda-version=12.9  # conda-forge's CUDA builds of pytorch: 12.9 has torch 2.13, 12.8 only 2.7
   - python=3.12
+  # torch from conda too, so every compiled library uses conda's C++ runtime. A pip
+  # torch loads the system's, and conda's scipy etc. then fail on machines with an
+  # older system runtime ("CXXABI_1.3.15 not found").
+  # >= 2.6: torch.load(weights_only=True), with which LION loads model files, had a
+  # code-execution bug before 2.6 (CVE-2025-32434).
+  - pytorch-gpu>=2.6
+  # CUDA's headers (cuda.h): Triton, which comes with pytorch-gpu, compiles a small
+  # helper with them the first time it runs a kernel (LION's MSDNet on GPUs)
+  - cuda-cudart-dev
+  # LION does not import torchvision, but mrpro and spyrit (pip, pyproject.toml)
+  # require it: from conda here, or pip would install it with a pip torch
+  - torchvision
+  - deepinv  # example scripts
+  - torchdiffeq
+  - torchmetrics  # example scripts
+  - imageio
+  - matplotlib
+  - numpy>=2,<2.5  # numpy 2 (TIGRE's wheels are built with it); 2.5 and above break spgl1 0.0.3 (currently latest version)
+  - opencv
+  - pandas
+  - pillow
+  - pyside6
+  - pywavelets
+  - scikit-image
+  - scipy
+  - spgl1
+  - statsmodels
+  - tifffile
+  - typing_extensions>=4.16

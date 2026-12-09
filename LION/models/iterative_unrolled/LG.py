@@ -1,33 +1,25 @@
 # This file is part of LION library
 # License : GPL-3
 #
-# Authors: Zak Shumaylov, Max Kiss, Ander Biguri
+# Author  : Zakhar Shumaylov, Max Kiss, Ander Biguri
 # Based on: https://arxiv.org/pdf/1704.04058.pdf
 # =============================================================================
 
 from LION.models.LIONmodel import LIONmodel, LIONModelParameter, ModelInputType
 
 from LION.utils.math import power_method
-from LION.utils.parameter import LIONParameter
-import LION.CTtools.ct_geometry as ct
-import LION.CTtools.ct_utils as ct_utils
-import LION.utils.utils as ai_utils
+from LION.utils.parameter import LIONParameter, OperatorParameters
 
-import numpy as np
-from pathlib import Path
-import warnings
-
-import tomosipo as ts
-from tomosipo.torch_support import to_autograd
-from ts_algorithms import fdk
-from LION.utils.math import power_method
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from LION.utils.citation import citation
 
 
 class LGblock(nn.Module):
+    """A learned-gradient block: 3x3 convolutions through the ``channels``
+    listed, with ReLUs between them."""
+
     def __init__(self, channels):
         super(LGblock, self).__init__()
 
@@ -42,18 +34,46 @@ class LGblock(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, x):
+        """The block's output for ``x``."""
         return self.block(x)
 
 
-class LG(LIONmodel.LIONmodel):
-    def __init__(self, geometry: ct.Geometry, model_parameters: LIONParameter = None):
-        super().__init__(model_parameters, geometry)
-        self.geometry = geometry
+class LG(LIONmodel):
+    """Learned Gradient (Adler and Öktem, 2017): ``n_iters`` updates of the
+    image, each a CNN of the image, a memory and the data-fit gradient ``Aᵀ(y
+    - A x)``, with learned step sizes; with ``tv``, also of a TV gradient
+    (LGTV). Starts from the initial reconstruction. Takes the measurements.
+
+    ``model_parameters`` (``default_parameters()``):
+
+    - ``channels``: each block's channels, a list: its input (the image, the
+      memory, the gradient, and the TV gradient with ``tv``) to its output
+      (the memory, then the update); [7, 32, 32, 6];
+    - ``n_iters``: the iterations (5);
+    - ``tv``: also give each block a TV gradient, with a learned step size
+      (LGTV; False, as the paper). ``LG.lgtv_parameters()`` are LGTV's."""
+
+    def __init__(
+        self,
+        operator_params: OperatorParameters,
+        model_parameters: LIONParameter = None,
+    ):
+        super().__init__(model_parameters, operator_params)
+        self.operator_params = operator_params
         self.channels = self.model_parameters.channels
         self.M = self.channels[-1] - 1
         self.n_iters = self.model_parameters.n_iters
+        self.tv = self.model_parameters.tv
+        # the block's input: the image, the memory, the gradient(s)
+        inputs = 1 + self.M + 1 + int(self.tv)
+        if self.channels[0] != inputs:
+            raise ValueError(
+                f"channels must start with {inputs} channels (the image, a memory "
+                f"of {self.M}, the gradient{' and the TV gradient' if self.tv else ''}), "
+                f"got channels={self.channels}"
+            )
 
-        self._make_operator()
+        self._make_operator(autograd=True)
         gd_step = 1 / (power_method(self.op)) ** 2
 
         for i in range(self.n_iters):
@@ -62,46 +82,59 @@ class LG(LIONmodel.LIONmodel):
         self.step_size = nn.ParameterList(
             [nn.Parameter(torch.ones(1) * gd_step) for i in range(self.n_iters)]
         )
-        self.tv_step_size = nn.ParameterList(
-            [nn.Parameter(torch.ones(1) * 1e-4) for i in range(self.n_iters)]
-        )
+        if self.tv:
+            self.tv_step_size = nn.ParameterList(
+                [nn.Parameter(torch.ones(1) * 1e-4) for i in range(self.n_iters)]
+            )
 
     @staticmethod
     def default_parameters():
+        """5 iterations of blocks of 32 channels, a memory of 5 channels, no
+        TV gradient (see the class)."""
         LG_params = LIONModelParameter()
-        LG_params.channels = [8, 32, 32, 6]
+        LG_params.channels = [7, 32, 32, 6]
         LG_params.n_iters = 5
+        LG_params.tv = False
         LG_params.model_input_type = ModelInputType.SINOGRAM
         return LG_params
 
     @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print("Adler, Jonas, and Öktem, Ozan.")
-            print(
-                '"Solving ill-posed inverse problems using iterative deep neural networks."'
-            )
-            print("Inverse Problems")
-            print("33.12 (2017): 124007.")
-        elif cite_format == "bib":
-            string = """
-            @article{adler2018learned,
-            title={Learned primal-dual reconstruction},
-            author={Adler, Jonas and {\"O}ktem, Ozan},
-            journal={IEEE transactions on medical imaging},
-            volume={37},
-            number={6},
-            pages={1322--1332},
-            year={2018},
-            publisher={IEEE}
-            }"""
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+    def lgtv_parameters():
+        """LGTV: LG whose blocks also get a TV gradient (``tv``), as in Kiss et
+        al., 2025 (see the class)."""
+        LG_params = LG.default_parameters()
+        LG_params.channels = [8, 32, 32, 6]
+        LG_params.tv = True
+        return LG_params
+
+    @staticmethod
+    def cite(cite_format="bib"):
+        """Where LG comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
+            @article{adler2017solving,
+            title={Solving ill-posed inverse problems using iterative deep neural networks},
+            author={Adler, Jonas and {\\"O}ktem, Ozan},
+            journal={Inverse Problems},
+            volume={33},
+            number={12},
+            pages={124007},
+            year={2017},
+            publisher={IOP Publishing}
+            }
+            """,
+            mla="""
+            Adler, Jonas, and Öktem, Ozan.
+            "Solving ill-posed inverse problems using iterative deep neural networks."
+            Inverse Problems
+            33.12 (2017): 124007.
+            """,
+        )
 
     def gradientTVnorm2D(self, f):
+        """The gradient of the (smoothed) isotropic total variation of the
+        images ``f`` (B, C, H, W)."""
         Gx = torch.diff(f, dim=2)
         Gy = torch.diff(f, dim=3)
         tvg = torch.zeros_like(f)
@@ -125,13 +158,13 @@ class LG(LIONmodel.LIONmodel):
 
     def forward(self, x):
 
+        """The reconstructions of the measurements ``x`` (B, 1, ...)."""
         B, C, W, H = x.shape
 
-        f = x.new_zeros(B, 1, *self.geometry.image_shape[1:])
-        for i in range(B):
-            aux = fdk(self.op, x[i, 0])
-            aux = torch.clip(aux, min=0)
-            f[i] = aux
+        f = x.new_zeros(B, 1, *self.op.domain_shape[1:])
+        f[:] = self.initial_reconstruction(
+            x[:, :1], self.op
+        )  # the operator's default (FDK for CT) unless set
 
         tmp = torch.zeros(f.shape).type_as(f)
         s = tmp.clone()
@@ -140,9 +173,10 @@ class LG(LIONmodel.LIONmodel):
 
         for i in range(self.n_iters):
             conv = getattr(self, f"{i}_conv")
-            del_L = self.step_size[i] * self.AT(x - self.A(f))
-            del_S = self.tv_step_size[i] * self.gradientTVnorm2D(f)
-            output = conv(torch.cat([f, s, del_L, del_S], dim=1))
+            gradients = [self.step_size[i] * self.op.adjoint(x - self.op(f))]
+            if self.tv:
+                gradients.append(self.tv_step_size[i] * self.gradientTVnorm2D(f))
+            output = conv(torch.cat([f, s, *gradients], dim=1))
             # output last channel
             f = f + output[:, self.M : self.M + 1]
             s = nn.ReLU()(output[:, 0 : self.M])

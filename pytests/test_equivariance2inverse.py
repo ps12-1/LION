@@ -1,0 +1,106 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri
+# =============================================================================
+"""Equivariance2Inverse on CPU without tomosipo: the paper's Gaussian
+post-log noise, its estimate from the data, and lambda.
+
+The CT operator is the identity (images and sinograms have the same shape).
+"""
+
+
+import pytest
+import torch
+
+from LION.operators.ct.ct_geometry import Geometry
+from pytests.helpers import IdentityStandIn, small_dncnn
+
+
+@pytest.fixture(autouse=True)
+def no_ct(monkeypatch):
+    monkeypatch.setattr(Geometry, "make_operator", lambda self: IdentityStandIn())
+
+
+# the authors' measured point response of 2DeteCT's detector 1 (dataset_consts.py)
+PRF_2DETECT = [
+    0.00553719,
+    0.01118421,
+    0.02565282,
+    0.0636673,
+    0.15764087,
+    0.47263522,
+    0.15764087,
+    0.0636673,
+    0.02565282,
+    0.01118421,
+    0.00553719,
+]
+
+
+def smooth_sinograms(n=4, angles=90, detectors=200):
+    t = torch.linspace(0, 1, detectors)
+    a = torch.linspace(0, 3.14, angles)[:, None]
+    sino = 3 * torch.exp(-((t - 0.5 - 0.2 * torch.sin(a)) ** 2) / 0.02)
+    sino = sino * (t > 0.1) * (t < 0.9)  # air at both ends, as clipped data
+    return sino.expand(n, 1, angles, detectors).clone()
+
+
+@pytest.mark.parametrize("kernel", [None, PRF_2DETECT], ids=["iid", "blurred"])
+def test_e2i_noise_std_estimate(kernel):
+    from LION.optimizers.Equivariance2InverseSolver import estimate_noise_std
+
+    torch.manual_seed(0)
+    clean = smooth_sinograms()
+    noise = 0.05 * torch.randn_like(clean)
+    if kernel is not None:
+        k = torch.tensor(kernel).view(1, 1, -1)
+        noise = torch.nn.functional.conv1d(
+            torch.nn.functional.pad(noise.reshape(-1, 1, 200), (5, 5), mode="reflect"),
+            k,
+        ).reshape(clean.shape)
+    noisy = torch.clamp(clean + noise, min=0) * (clean > 0)  # air clipped to 0
+    assert estimate_noise_std(noisy, kernel) == pytest.approx(0.05, rel=0.05)
+
+
+def make_e2i_solver(monkeypatch, params=None):
+    import LION.optimizers.Equivariance2InverseSolver as e2i
+
+    model = small_dncnn()
+    if params is not None:
+        params.recon_fn = lambda sino, op: sino
+    else:
+        params = e2i.Equivariance2InverseSolver.default_parameters()
+        params.recon_fn = lambda sino, op: sino
+    return e2i.Equivariance2InverseSolver(
+        model,
+        torch.optim.SGD(model.parameters(), lr=1e-2),
+        torch.nn.MSELoss(),
+        solver_params=params,
+        operator_params=Geometry.default_parameters(),
+        device=torch.device("cpu"),
+        verbose=False,
+    )
+
+
+def test_e2i_equivariance_strength(monkeypatch):
+    """With equivariance_strength = 0 only the data consistency term is left."""
+    import LION.optimizers.Equivariance2InverseSolver as e2i
+
+    params = e2i.Equivariance2InverseSolver.default_parameters()
+    params.noise_std = 0.1
+    params.equivariance_strength = 0.0
+    solver = make_e2i_solver(monkeypatch, params)
+    sinos = torch.rand(2, 1, 16, 16)
+    torch.manual_seed(3)
+    loss = solver.mini_batch_step(sinos, None)
+    torch.manual_seed(3)
+    j = torch.randint(0, 16, (1,)).item()  # the held-out angle, drawn first
+    masked = sinos.clone()
+    masked[:, :, j] = 0
+    with torch.no_grad():
+        expected = (
+            (solver.model(masked * 16 / 15)[:, :, j] - sinos[:, :, j]) ** 2
+        ).mean()
+    torch.testing.assert_close(loss.detach(), expected)

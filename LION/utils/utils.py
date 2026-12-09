@@ -1,30 +1,55 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri, Emilien Valat, Thanh Trung (Troy) Vu
+# =============================================================================
 import json
-import numpy as np
+import shlex
 import subprocess
 from pathlib import Path
-from typing import Dict
-import pathlib
-import argparse
 
-## JSON numpy encoder
-class NumpyEncoder(json.JSONEncoder):
+import numpy as np
+import torch
+
+
+class JSONParamEncoder(json.JSONEncoder):
+    """A JSON encoder for LION's parameters: paths become strings, tensors and
+    numpy arrays lists (numbers when scalar). Use as ``json.dump(...,
+    cls=JSONParamEncoder)``."""
+
     def default(self, obj):
-        # NumPy scalar -> native Python scalar
+        """``obj`` as something JSON can write; the standard encoder's
+        TypeError for other types."""
+        # Handle pathlib.Path
+        if isinstance(obj, Path):
+            return str(obj)
+
+        # Handle torch.Tensor
+        if isinstance(obj, torch.Tensor):
+            # Scalar tensor -> Python number
+            if obj.dim() == 0:
+                return obj.item()
+            # Non-scalar tensor -> nested lists
+            return obj.detach().cpu().tolist()
+
+        # Handle NumPy scalar types
         if isinstance(obj, np.generic):
             return obj.item()
-        # NumPy array -> list
+
+        # Handle NumPy arrays
         if isinstance(obj, np.ndarray):
             return obj.tolist()
-        return json.JSONEncoder.default(self, obj)
 
-
-def get_git_revision_hash() -> str:
-    "Gets git commit hash"
-    return subprocess.check_output(["git", "rev-parse", "HEAD"]).decode("ascii").strip()
+        # Fallback to the standard behaviour (will raise TypeError if unknown)
+        return super().default(obj)
 
 
 # Run cmd line
-def run_cmd(cmd, verbose=True, *args, **kwargs):
+def run_cmd(cmd, verbose=True):
+    """Runs the shell command ``cmd`` and returns its output; a RuntimeError
+    with its error output if it fails. ``verbose``: print the command and its
+    output."""
     if verbose:
         print(cmd)
     process = subprocess.Popen(
@@ -33,46 +58,24 @@ def run_cmd(cmd, verbose=True, *args, **kwargs):
     std_out, std_err = process.communicate()
 
     if process.returncode:
-        print("Error encountered in commad line call:")
-        raise RuntimeError(std_err.strip())
+        raise RuntimeError(f"{cmd} failed: {std_err.strip()}")
     if verbose:
         print(std_out.strip(), std_err)
     return std_out.strip()
 
 
-def check_if_file_changed_git(fname, hash1, hash2) -> bool:
-    bash_command = f"git diff --name-only {hash1} {hash2} {fname}"
-    out = run_cmd(bash_command, verbose=False)
-    return bool(out)
-
-
-# This replaces standard python warnings with a custom format
-def custom_format_warning(msg, *args, **kwargs):
-    # ignore everything except the message
-    return str(msg) + "\n"
-
-
-def str2bool(v):
-    if isinstance(v, bool):
-        return v
-    if v.lower() in ("yes", "true", "t", "y", "1"):
-        return True
-    elif v.lower() in ("no", "false", "f", "n", "0"):
-        return False
-    else:
-        raise argparse.ArgumentTypeError("Boolean value expected.")
-
-
 def unzip_file(zipped_file_path: Path, unzipped_file_path: Path) -> None:
-    """Unzip file. First tries unzip command then 7zip if unzip fails"""
+    """Unzips ``zipped_file_path`` into ``unzipped_file_path`` with ``unzip``
+    (``7z`` if that fails), then deletes the zip file."""
     try:
         print(f"Unzipping {zipped_file_path} files with unzip...")
-        bash_command = f"unzip {zipped_file_path} -d {unzipped_file_path}"
+        bash_command = f"unzip {shlex.quote(str(zipped_file_path))} -d {shlex.quote(str(unzipped_file_path))}"
         run_cmd(bash_command)
     except RuntimeError:
         try:
             print("Unzipping with Unzip failed. Unzipping with 7zip")
-            bash_command = f"7z x {zipped_file_path} -o {unzipped_file_path} -y"
+            # 7z takes the output folder glued to the flag: -o<folder>
+            bash_command = f"7z x {shlex.quote(str(zipped_file_path))} -o{shlex.quote(str(unzipped_file_path))} -y"
             run_cmd(bash_command)
         except RuntimeError:
             raise RuntimeError("Both unzip and 7zip failed for unzipping")
@@ -83,26 +86,25 @@ def unzip_file(zipped_file_path: Path, unzipped_file_path: Path) -> None:
 
 
 def download_file(placeholder_url: str, file_path: Path) -> None:
-    """
-    Downloads file from placeholder_url. Tries first with wget, then with curl.
-
-    """
+    """Downloads ``placeholder_url`` to ``file_path`` with ``wget`` (``curl``
+    if that fails), unless the file is there already."""
     if not file_path.is_file():
         try:
             print(f"Downloading {placeholder_url} with wget...")
+            # -O sets the full output path (it overrides -P)
             bash_command = (
-                f"wget {placeholder_url} -P {file_path.parent} -O {file_path.stem}"
+                f"wget {shlex.quote(placeholder_url)} -O {shlex.quote(str(file_path))}"
             )
             run_cmd(bash_command)
 
         except RuntimeError:
             try:
                 print("Downloading with wget failed. Downloading with curl...")
-                bash_command = f"curl {placeholder_url} > {file_path}"
+                bash_command = f"curl -fL {shlex.quote(placeholder_url)} -o {shlex.quote(str(file_path))}"
                 run_cmd(bash_command)
             except RuntimeError:
                 raise RuntimeError("curl and wget failed, cannot download")
 
-        print("Dowload DONE!")
+        print("Download done!")
     else:
         print(f"{file_path.stem} already exists in {file_path.parent}, passing")

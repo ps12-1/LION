@@ -1,20 +1,34 @@
 # This file is part of LION library
 # License : GPL-3
 #
-# Author: Ferdia Sherry
+# Author  : Ferdia Sherry
 # Modifications: -
 # =============================================================================
 
-from LION.models.LIONmodel import LIONmodel, LIONModelParameter, ModelInputType
+from LION.models.LIONmodel import (
+    LIONmodel,
+    LIONModelParameter,
+    ModelInputType,
+    noise_level_map,
+)
 from LION.utils.parameter import LIONParameter
 
 from inspect import getmembers, isfunction
 from typing import Optional
 
 import torch
+from LION.utils.citation import citation
+
+#: The authors' grayscale DRUNet weights (``DRUNet.pretrained``); the file
+#: name carries the start of their SHA-256, which torch checks.
+DRUNET_GRAY_URL = "https://github.com/cszn/KAIR/releases/download/v1.0/drunet_gray.pth"
+DRUNET_GRAY_FILE = "drunet_gray-e27fb294.pth"
 
 
 class ResBlock(torch.nn.Module):
+    """A residual block of DRUNet: two convolutions with ``act`` between them,
+    added to the input."""
+
     def __init__(
         self,
         n_channels=64,
@@ -41,6 +55,7 @@ class ResBlock(torch.nn.Module):
         )
 
     def forward(self, x):
+        """``x`` plus the block's two convolutions of it."""
         res = self.conv2(self.act(self.conv1(x)))
         return x + res
 
@@ -52,6 +67,8 @@ def downsample_strideconv(
     stride=2,
     bias_free=True,
 ):
+    """A strided convolution that halves the image size (DRUNet's
+    downsampling)."""
     return torch.nn.Conv2d(
         in_channels,
         out_channels,
@@ -68,6 +85,8 @@ def upsample_convtranspose(
     stride=2,
     bias_free=True,
 ):
+    """A transposed convolution that doubles the image size (DRUNet's
+    upsampling)."""
     return torch.nn.ConvTranspose2d(
         in_channels,
         out_channels,
@@ -78,15 +97,34 @@ def upsample_convtranspose(
 
 
 class DRUNet(LIONmodel):
+    """DRUNet (Zhang et al., 2021): the denoiser of Deep Plug-and-Play Image
+    Restoration, a U-Net of residual blocks over four scales, without biases by
+    default, optionally taking the noise level as an extra input channel. Takes
+    images.
+
+    ``model_parameters`` (``default_parameters()``):
+
+    - ``in_channels``, ``out_channels``: 1, 1;
+    - ``int_channels``: the first scale's channels, doubled at each scale (64);
+    - ``kernel_size``: 3x3;
+    - ``n_blocks``: residual blocks per scale (4);
+    - ``use_noise_level``: the noise level as an input channel, as in the paper
+      (False);
+    - ``bias_free``: no biases (True);
+    - ``act``: a ``torch.nn.functional`` activation ("leaky_relu");
+    - ``enforce_positivity``: a ReLU on the output (False)."""
+
     def __init__(self, model_parameters: LIONParameter = None):
         super().__init__(model_parameters)
-        if self.model_parameters.act.lower() in dict(
-            getmembers(torch.nn.functional, isfunction)
-        ):
-            self._act = torch.nn.functional.__dict__[self.model_parameters.act]
+
+        model_parameters = self.model_parameters
+
+        act = self.model_parameters.act.lower()
+        if act in dict(getmembers(torch.nn.functional, isfunction)):
+            self._act = torch.nn.functional.__dict__[act]
         else:
             raise ValueError(
-                f"`torch.nn.functional` does not export a function '{model_parameters.act}'."
+                f"`torch.nn.functional` does not export a function '{self.model_parameters.act}'."
             )
         self.lift = torch.nn.Conv2d(
             (
@@ -220,6 +258,9 @@ class DRUNet(LIONmodel):
 
     @staticmethod
     def default_parameters():
+        """The paper's architecture (64 channels, 4 residual blocks per scale,
+        no biases), without the noise level input by default (see the class).
+        """
         params = LIONModelParameter()
         params.model_input_type = ModelInputType.IMAGE
         params.in_channels = 1
@@ -233,45 +274,70 @@ class DRUNet(LIONmodel):
         params.enforce_positivity = False
         return params
 
-    @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print(
-                "Zhang, Kai, Yawei, Li, Wangmeng, Zuo, Lei, Zhang, Luc, Van Gool, Radu, Timofte."
-            )
-            print('"Plug-and-Play Image Restoration With Deep Denoiser Prior".')
-            print(
-                "\x1b[3mIEEE Transactions on Pattern Analysis and Machine Intelligence\x1b[0m"
-            )
-            print("44. 10(2022): 6360-6376.")
-        elif cite_format == "bib":
-            print("@article{zhang2022plug,")
-            print(
-                "author={Zhang, Kai and Li, Yawei and Zuo, Wangmeng and Zhang, Lei and Van Gool, Luc and Timofte, Radu},"
-            )
-            print(
-                "journal={IEEE Transactions on Pattern Analysis and Machine Intelligence},"
-            )
-            print("title={Plug-and-Play Image Restoration With Deep Denoiser Prior},")
-            print("year={2022},")
-            print("volume={44},")
-            print("number={10},")
-            print("pages={6360-6376},")
-            print("doi={10.1109/TPAMI.2021.3088914}")
-            print("}")
-        else:
-            raise ValueError(
-                f'`cite_format` "{cite_format}" is not understood, only "MLA" and "bib" are supported'
-            )
+    @classmethod
+    def pretrained(cls, verbose: int = 1):
+        """The authors' trained grayscale DRUNet (``drunet_gray.pth``, from
+        their KAIR repository): trained on natural images in [0, 1] with
+        Gaussian noise levels up to 50/255, given as the noise level input.
+        Their architecture is this one with ``act="relu"`` and
+        ``use_noise_level=True``.
 
-    def forward(self, x0, noise_level: Optional[float] = None):
+        The weights (130 MB) are downloaded once into torch's hub cache
+        (``torch.hub.get_dir()``) and checked against their hash; ``verbose``
+        (1) shows the download's progress. The model is on LION's device.
+        Give it images in [0, 1] (e.g. ``set_normalisation``) and noise levels
+        in those units."""
+        from LION.utils.device import default_device
+
+        params = cls.default_parameters()
+        params.act = "relu"
+        params.use_noise_level = True
+        model = cls(params)
+        weights = torch.hub.load_state_dict_from_url(
+            DRUNET_GRAY_URL,
+            map_location="cpu",
+            progress=verbose > 0,
+            check_hash=True,
+            file_name=DRUNET_GRAY_FILE,
+            weights_only=True,
+        )
+        # The authors' layers are LION's, in the same order, with other names
+        model.load_state_dict(dict(zip(model.state_dict(), weights.values())))
+        return model.to(default_device())
+
+    @staticmethod
+    def cite(cite_format="bib"):
+        """Where DRUNet comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
+            @article{zhang2022plug,
+            author={Zhang, Kai and Li, Yawei and Zuo, Wangmeng and Zhang, Lei and Van Gool, Luc and Timofte, Radu},
+            journal={IEEE Transactions on Pattern Analysis and Machine Intelligence},
+            title={Plug-and-Play Image Restoration With Deep Denoiser Prior},
+            year={2022},
+            volume={44},
+            number={10},
+            pages={6360-6376},
+            doi={10.1109/TPAMI.2021.3088914}
+            }
+            """,
+            mla="""
+            Zhang, Kai, Yawei, Li, Wangmeng, Zuo, Lei, Zhang, Luc, Van Gool, Radu, Timofte.
+            "Plug-and-Play Image Restoration With Deep Denoiser Prior".
+            IEEE Transactions on Pattern Analysis and Machine Intelligence
+            44. 10(2022): 6360-6376.
+            """,
+        )
+
+    def forward(self, x0, noise_level=None):
+        """``noise_level`` (with ``use_noise_level``): one number, or one per
+        image of the batch."""
         if self.model_parameters.use_noise_level:
-            assert (
-                isinstance(noise_level, float) and noise_level >= 0.0
-            ), "`noise_level` must be a non-negative float, instead got: " + str(
-                type(noise_level)
-            )
-            x0 = torch.cat((x0, noise_level * torch.ones_like(x0)), dim=1)
+            if noise_level is None:
+                raise ValueError("DRUNet with use_noise_level needs noise_level")
+            # one extra input channel holding the noise level
+            x0 = torch.cat((x0, noise_level_map(noise_level, x0)), dim=1)
         x1 = self.lift(x0)
         x2 = self.down1(x1)
         x3 = self.down2(x2)

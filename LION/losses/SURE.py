@@ -1,12 +1,24 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri, Charlie Shoebridge
+# =============================================================================
 from typing import Optional
 import torch.nn as nn
-import torch.nn.functional as F
 import torch
 import warnings
 from LION.models.LIONmodel import ModelInputType
+from LION.utils.citation import citation
 
 
 class SURE(nn.Module):
+    """Stein's unbiased risk estimate as a self-supervised loss for denoisers
+    of Gaussian noise of standard deviation ``noise_std`` (Metzler et al.,
+    2018), its divergence estimated by Monte Carlo with a perturbation
+    ``epsilon`` (``default_epsilon`` if None). Not usable yet: it raises, as CT
+    noise isn't Gaussian (issue #144)."""
+
     def __init__(self, noise_std: float, epsilon: Optional[float] = None) -> None:
         super().__init__()
         self.epsilon = epsilon
@@ -21,6 +33,7 @@ class SURE(nn.Module):
 
     def forward(self, noisy, model):
 
+        """The loss of the denoiser ``model`` on the ``noisy`` images."""
         if model.get_input_type() != ModelInputType.IMAGE:
             raise NotImplementedError(
                 "Generalized SURE loss is not implemented yet, this only works for denoising networks"
@@ -42,27 +55,26 @@ class SURE(nn.Module):
 
     @staticmethod
     def default_epsilon(y):
+        """The default perturbation: the maximum of ``y`` / 1000."""
         return torch.max(y) / 1000
 
     @staticmethod
-    def cite(cite_format="MLA"):
-
-        if cite_format == "MLA":
-            print("Metzler, Christopher A., et al.")
-            print('"Unsupervised learning with Steins unbiased risk estimator."')
-            print("\x1B[3m  arXiv preprint arXiv:1805.10531 \x1B[0m")
-            print("2018")
-
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where SURE comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{metzler2018unsupervised,
             title={Unsupervised learning with Stein's unbiased risk estimator},
             author={Metzler, Christopher A and Mousavi, Ali and Heckel, Reinhard and Baraniuk, Richard G},
             journal={arXiv preprint arXiv:1805.10531},
             year={2018}
-            }"""
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+            }
+            """,
+            mla="""
+            Metzler, Christopher A., et al.
+            "Unsupervised learning with Steins unbiased risk estimator."
+              arXiv preprint arXiv:1805.10531 
+            2018
+            """,
+        )

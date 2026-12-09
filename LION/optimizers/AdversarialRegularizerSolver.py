@@ -1,216 +1,122 @@
 # This file is part of LION library
-# License : BSD-3
+# License : GPL-3
 #
-# Author  : Zakhar Shumaylow, Charlie Shoebridge
+# Author  : Zakhar Shumaylov, Charlie Shoebridge
 # Modifications: Ander Biguri
 # =============================================================================
+from __future__ import annotations
 
 import numpy as np
+from typing import Optional
+
 import torch
 from torch.optim.optimizer import Optimizer
-from tqdm import tqdm
-from LION.CTtools.ct_geometry import Geometry
-from LION.classical_algorithms.fdk import fdk
-from tomosipo.torch_support import to_autograd
-from LION.exceptions.exceptions import LIONSolverException
+
 from LION.models.LIONmodel import LIONmodel, ModelInputType
-from LION.optimizers.LIONsolver import LIONsolver, SolverParams
+from LION.optimizers.LIONsolver import LIONsolver
 from LION.utils.parameter import LIONParameter
-
-
-class ARParams(SolverParams):
-    def __init__(
-        self,
-        optimizer_params: LIONParameter,
-        early_stopping: bool = False,
-        no_steps: int = 150,
-        step_size: float = 1e-6,
-        beta_rate: float = 0.95,
-        lambd_gp: float = 1e-1,
-    ):
-        super().__init__()
-        self.early_stopping = early_stopping
-        self.no_steps = no_steps
-        self.step_size = step_size
-        self.optimizer_params = optimizer_params
-        self.beta_rate = beta_rate
-        self.lambd_gp = lambd_gp
+from LION.utils.citation import citation
+from LION.utils.parameter import OperatorParameters
 
 
 class ARSolver(LIONsolver):
+    """Trains an adversarial regulariser (Lunz et al., 2018).
+
+    Training compares clean images with reconstructions of the measurements
+    (``recon_fn``, by default the operator's: FDK for CT) (WGAN loss with
+    gradient penalty). The WGAN loss doesn't measure reconstructions, so
+    validation and testing reconstruct with a ``LearnedRegularizerReconstructor``
+    you make and give (``set_validation(..., reconstructor=...)``): the
+    solver uses it with the regulariser being trained. Its settings (e.g.
+    ``alpha``, which ``estimate_alpha`` estimates as in the paper) are the
+    reconstructor's. To reconstruct with a trained regulariser, use the same
+    class with the model.
+    """
+
     def __init__(
         self,
         model: LIONmodel,
         optimizer: Optimizer,
-        recon_optimizer_type,
-        geometry: Geometry = None,
-        verbose: bool = True,
-        device: torch.device = torch.device(f"cuda:{torch.cuda.current_device()}"),
-        solver_params: ARParams | None = None,
+        operator_params: OperatorParameters = None,
+        solver_params: LIONParameter | None = None,
+        model_regularization=None,
+        scheduler=None,
+        scheduler_step: str = "epoch",
+        verbose: int = 1,
+        device: torch.device = None,
+        seed: Optional[int] = 0,
+        deterministic: bool = False,
     ) -> None:
         super().__init__(
-            model, optimizer, self.wgan_loss, geometry, verbose, device, solver_params
+            model,
+            optimizer,
+            self.wgan_loss,
+            operator_params=operator_params,
+            solver_params=solver_params,
+            model_regularization=model_regularization,
+            scheduler=scheduler,
+            scheduler_step=scheduler_step,
+            verbose=verbose,
+            device=device,
+            seed=seed,
+            deterministic=deterministic,
         )
-        self.recon_optimizer_type = recon_optimizer_type
-        self.A = to_autograd(self.op, num_extra_dims=1)
-        self.AT = to_autograd(self.op.T, num_extra_dims=1)
-        self.alpha = 1.0
 
-    def estimate_alpha(self, dataloader):
-        if dataloader is not None:
-            residual = 0.0
-            for _, (sino, target) in enumerate(dataloader):
-                residual += torch.linalg.vector_norm(
-                    self.AT(self.A(target) - sino), dim=(2, 3)
-                ).mean()
-                # residual += torch.sqrt(((self.AT(self.A(target) - data))**2).sum())
-            self.alpha = residual / len(dataloader.dataset)
-        if self.verbose:
-            print("Estimated alpha: " + str(self.alpha))
+    # Its models reconstruct only through a reconstructor (LION.evaluation
+    # refuses their files alone).
+    reconstructed_with = "LearnedRegularizerReconstructor"
 
     @staticmethod
-    def default_parameters() -> ARParams:
-        raise LIONSolverException(
-            "Cannot construct default parameters for ARSolver, need to provide validation/testing optimizer parameters"
+    def default_parameters() -> LIONParameter:
+        """``lambd_gp``: the weight of the gradient penalty in the WGAN
+        training loss (0.1). ``recon_fn``: how measurements are reconstructed
+        into the "bad" reconstructions the regulariser learns to tell from
+        clean images, ``recon_fn(y, op)``; "default": the operator's default
+        reconstruction (FDK for CT), replaced by that function when the
+        solver is made."""
+        params = LIONParameter()
+        params.lambd_gp = 1e-1
+        params.recon_fn = "default"
+        return params
+
+    def set_validation(
+        self,
+        validation_loader,
+        validation_freq,
+        validation_fn=None,
+        validation_fname=None,
+        reconstructor=None,
+    ):
+        """As ``LIONsolver.set_validation``; ``reconstructor`` (a
+        ``LearnedRegularizerReconstructor``) is needed. By default, validate
+        with the MSE between reconstruction and target."""
+        _needs(reconstructor, "set_validation")
+        if validation_fn is None:
+            validation_fn = torch.nn.MSELoss()
+        super().set_validation(
+            validation_loader,
+            validation_freq,
+            validation_fn,
+            validation_fname,
+            reconstructor,
         )
 
-    def var_energy(self, recon, sino):
-        return (
-            0.5 * ((self.A(recon) - sino) ** 2).sum()
-            + self.alpha * (self.model(recon)).sum()
-        )
+    def set_testing(self, test_loader, testing_fn=None, reconstructor=None):
+        """As ``LIONsolver.set_testing``; ``reconstructor`` is needed."""
+        _needs(reconstructor, "set_testing")
+        if testing_fn is None:
+            testing_fn = torch.nn.MSELoss()
+        super().set_testing(test_loader, testing_fn, reconstructor)
 
-    def validate(self):
-        if self.check_validation_ready() != 0:
-            raise LIONSolverException(
-                "Solver not ready for validation. Please call set_validation."
-            )
-
-        # these always pass if the above does, this is just to placate static type checker
-        assert self.validation_loader is not None
-        assert self.validation_fn is not None
-
-        status = self.model.training
-        self.model.eval()
-
-        self.estimate_alpha(
-            self.validation_loader if self.validation_loader is not None else None
-        )
-
-        validation_loss = np.array([])
-        for sino, target in tqdm(self.validation_loader):
-            recon = fdk(sino, self.op)
-
-            recon = torch.nn.Parameter(recon)
-
-            optimizer = self.recon_optimizer_type(
-                [recon],
-                *self.solver_params.optimizer_params.unpack(),
-                lr=self.solver_params.step_size,
-            )
-            lr = self.solver_params.step_size
-
-            for _ in range(self.solver_params.no_steps):
-                optimizer.zero_grad()
-
-                energy = self.var_energy(recon, sino)
-                energy.backward(retain_graph=True)
-
-                assert recon.grad is not None
-                while (
-                    self.var_energy(recon - recon.grad * lr, sino)
-                    > energy - 0.5 * lr * (recon.grad.norm(dim=(2, 3)) ** 2).mean()
-                ):
-                    lr = self.solver_params.beta_rate * lr
-                for g in optimizer.param_groups:
-                    g["lr"] = lr
-
-                optimizer.step()
-
-            validation_loss = np.append(
-                validation_loss, self.validation_fn(recon, target).item()
-            )
-
-        if self.verbose:
-            print(
-                f"Validation loss mean: {validation_loss.mean()} - Validation loss std: {validation_loss.std()}"
-            )
-
-        # return to train if it was in train
-        if status:
-            self.model.train()
-
-        return np.mean(validation_loss)
-
-    def test(self):
-        if self.check_testing_ready() != 0:
-            raise LIONSolverException(
-                "Solver not ready for testing. Please call set_testing."
-            )
-
-        # these always pass if the above does, this is just to placate static type checker
-        assert self.test_loader is not None
-        assert self.testing_fn is not None
-
-        status = self.model.training
-        self.model.eval()
-
-        if self.verbose:
-            print(f"Testing model after {self.current_epoch} epochs of training")
-
-        self.estimate_alpha(self.test_loader)
-
-        test_loss = np.array([])
-        for sino, target in tqdm(self.test_loader):
-            bad_recon = fdk(sino, self.op)
-
-            recon = torch.nn.Parameter(bad_recon.clone()).requires_grad_(True)
-
-            optimizer = self.recon_optimizer_type(
-                [recon],
-                *self.solver_params.optimizer_params.unpack(),
-                lr=self.solver_params.step_size,
-            )
-            lr = self.solver_params.step_size
-
-            for _ in tqdm(range(self.solver_params.no_steps)):
-                optimizer.zero_grad()
-
-                energy = self.var_energy(recon, sino)
-                energy.backward(retain_graph=True)
-
-                assert recon.grad is not None
-                while (
-                    self.var_energy(recon - recon.grad * lr, sino)
-                    > energy - 0.5 * lr * (recon.grad.norm(dim=(2, 3)) ** 2).mean()
-                ):
-                    lr = self.solver_params.beta_rate * lr
-                for g in optimizer.param_groups:
-                    g["lr"] = lr
-
-                optimizer.step()
-
-                with torch.no_grad():
-                    test_loss = np.append(
-                        test_loss, self.testing_fn(recon, target).item()
-                    )
-
-        if self.verbose:
-            print(
-                f"Testing loss mean: {test_loss.mean()} - Testing loss std: {test_loss.std()}"
-            )
-
-        # return to train if it was in train
-        if status:
-            self.model.train()
-
-        return test_loss
-
-    def wgan_loss(self, sino_batch, target_batch):
-        bad_recon = fdk(sino_batch, self.op)
+    def wgan_loss(self, y, target_batch):
+        """The WGAN loss with gradient penalty: the regulariser's mean on
+        clean images (``target_batch``) minus its mean on reconstructions of
+        ``y``, plus ``lambd_gp`` times the gradient penalty at random points
+        between them."""
+        bad_recon = self.reconstruct_measurements(y, self.op)
         if self.do_normalise and self.model.get_input_type() == ModelInputType.IMAGE:
-            bad_recon = self.model.normalise.normalise(bad_recon)
-            target_batch = self.model.normalise.normalise(target_batch)
+            bad_recon = self.model.normalise(bad_recon)
+            target_batch = self.model.normalise(target_batch)
 
         epsilon = torch.Tensor(
             np.random.random((target_batch.shape[0], 1, 1, 1))
@@ -245,28 +151,38 @@ class ARSolver(LIONsolver):
         )
         return loss
 
-    def mini_batch_step(self, sino_batch, target_batch) -> float:
-        return self.wgan_loss(sino_batch, target_batch)
+    def mini_batch_step(self, y, target_batch) -> float:
+        """The WGAN loss of the batch (``wgan_loss``)."""
+        return self._regularized(self.wgan_loss(y, target_batch))
 
     @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print("Lunz, Sebastian, Ozan Öktem, and Carola-Bibiane Schönlieb")
-            print('"Adversarial regularizers in inverse problems."')
-            print("neural information processing systems 31 (2018).")
-            print("arXiv:2008.02839 (2020).")
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where ARSolver comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{lunz2018adversarial,
             title={Adversarial regularizers in inverse problems},
-            author={Lunz, Sebastian and {\"O}ktem, Ozan and Sch{\"o}nlieb, Carola-Bibiane},
+            author={Lunz, Sebastian and {\\"O}ktem, Ozan and Sch{\\"o}nlieb, Carola-Bibiane},
             journal={Advances in neural information processing systems},
             volume={31},
             year={2018}
             }
-            """
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+            """,
+            mla="""
+            Lunz, Sebastian, Ozan Öktem, and Carola-Bibiane Schönlieb
+            "Adversarial regularizers in inverse problems."
+            neural information processing systems 31 (2018).
+            arXiv:2008.02839 (2020).
+            """,
+        )
+
+
+def _needs(reconstructor, where):
+    if reconstructor is None:
+        raise ValueError(
+            f"ARSolver.{where} needs a reconstructor: the regulariser alone "
+            "doesn't reconstruct. Give e.g. "
+            "reconstructor=LearnedRegularizerReconstructor(operator, "
+            "parameters=...) (alpha: estimate_alpha(op, loader))"
+        )

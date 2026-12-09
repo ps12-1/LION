@@ -1,0 +1,437 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri
+# =============================================================================
+"""Specs (LION.utils.spec): components written as the call that builds them, and
+models saved and loaded with them."""
+
+import importlib
+import inspect
+import json
+import os
+import pathlib
+import tempfile
+import warnings
+
+# the datasets' default folders are in LION_DATA_PATH
+os.environ.setdefault("LION_DATA_PATH", tempfile.gettempdir())
+
+import numpy as np
+import pytest
+import torch
+
+import LION.experiments.deteCT_benchmark as benchmark_experiments
+import LION.experiments.ct_experiments as ct_experiments
+import LION.models
+from LION.operators.ct.ct_geometry import Geometry
+from LION.metrics.haarpsi import HAARPsi
+from LION.metrics.psnr import PSNR
+from LION.models.CNNs.dncnn import DnCNN
+from LION.models.LIONmodel import LIONmodel, ModelInputType
+from LION.models.PnP.gradient_step_denoiser import GSD
+from LION.utils.parameter import LIONParameter
+from LION.utils import spec
+from pytests.helpers import resave
+from LION.utils.spec import SpecError, build, encode, to_spec
+
+
+def same(a, b, where="") -> list:
+    """Differences between two values, in type and value (empty if the same)."""
+    if type(a) is not type(b):
+        return [f"{where}: {type(a).__name__} -> {type(b).__name__}"]
+    if isinstance(a, LIONParameter):
+        if set(vars(a)) != set(vars(b)):
+            return [f"{where}: names {sorted(vars(a))} -> {sorted(vars(b))}"]
+        return sum(
+            (same(getattr(a, k), getattr(b, k), f"{where}.{k}") for k in vars(a)), []
+        )
+    if isinstance(a, np.ndarray):
+        ok = a.dtype == b.dtype and a.shape == b.shape and np.array_equal(a, b)
+        return [] if ok else [f"{where}: array"]
+    if isinstance(a, (list, tuple)):
+        if len(a) != len(b):
+            return [f"{where}: length"]
+        return sum(
+            (same(x, y, f"{where}[{i}]") for i, (x, y) in enumerate(zip(a, b))), []
+        )
+    if isinstance(a, dict):
+        if set(a) != set(b):
+            return [f"{where}: keys"]
+        return sum((same(a[k], b[k], f"{where}[{k!r}]") for k in a), [])
+    return [] if a == b else [f"{where}: {a!r} -> {b!r}"]
+
+
+def through_json(value):
+    """``value`` written as a spec, through a JSON file's text, and built again."""
+    return build(json.loads(json.dumps(encode(value))))
+
+
+def parameter(**values):
+    """A LIONParameter with these attributes (LIONParameter(**values) would turn
+    dict values into LIONParameters, and fails on non-string keys)."""
+    p = LIONParameter()
+    for name, value in values.items():
+        setattr(p, name, value)
+    return p
+
+
+def model_classes():
+    """Every LIONmodel in LION/models, found by file (some folders have no
+    __init__.py, which pkgutil skips). Files an import statement can't name
+    (e.g. in a folder called MS-D, left in old clones) are not LION's."""
+    classes = set()
+    root = pathlib.Path(LION.models.__path__[0])
+    for path in sorted(root.rglob("*.py")):
+        parts = path.relative_to(root).with_suffix("").parts
+        if path.name == "__init__.py" or not all(p.isidentifier() for p in parts):
+            continue
+        name = ".".join(("LION", "models") + parts)
+        module = importlib.import_module(name)
+        for _, cls in inspect.getmembers(module, inspect.isclass):
+            if (
+                issubclass(cls, LIONmodel)
+                and cls is not LIONmodel
+                and cls.__module__ == module.__name__
+            ):
+                classes.add(cls)
+    return sorted(classes, key=lambda c: c.__name__)
+
+
+def experiment_parameters():
+    """One experiment of each module and dataset: within a module, experiments
+    differ only in their parameters' values."""
+    found = {}
+    for module in (ct_experiments, benchmark_experiments):
+        for dataset in ("LIDC-IDRI", "2DeteCT"):
+            for name, cls in inspect.getmembers(module, inspect.isclass):
+                if cls.__module__ != module.__name__ or inspect.isabstract(cls):
+                    continue
+                try:
+                    found[f"{name}[{dataset}]"] = cls.default_parameters(
+                        dataset=dataset
+                    )
+                except TypeError:
+                    found[name] = cls.default_parameters()
+                except (ValueError, NotImplementedError):
+                    continue  # not possible with that dataset
+                break
+    return found
+
+
+# --------------------------------------------------------------------------
+# Values
+
+
+@pytest.mark.parametrize("cls", model_classes(), ids=lambda c: c.__name__)
+def test_model_parameters_come_back_the_same(cls):
+    """Classes (nested ones too), enums, tuples: what plain JSON loses."""
+    params = cls.default_parameters()
+    assert same(params, through_json(params)) == []
+
+
+@pytest.mark.parametrize("name, params", experiment_parameters().items())
+def test_experiment_parameters_come_back_the_same(name, params):
+    """Including their Geometry, numpy arrays and Paths."""
+    assert same(params, through_json(params)) == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [1, (2, 3)],
+        (1, 2.0, "x"),
+        {1, 2},
+        np.array([1, 2, 3], dtype=np.int16),
+        np.linspace(0, 1, 5),
+        ModelInputType.IMAGE,
+        pathlib.Path("some/folder"),
+        {"a": 1, "b": [2, 3]},
+        {1: 290, 2: 100},  # deteCT's I0 per detector
+        parameter(I0={1: 290, 2: 100}, inner=LIONParameter(depth=2)),
+    ],
+    ids=lambda v: type(v).__name__,
+)
+def test_values_come_back_the_same(value):
+    assert same(value, through_json(value)) == []
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        (lambda x: x, "lambda"),
+        (torch.zeros(2), "tensor"),
+        (np.array([object(), object()]), "objects"),
+    ],
+    ids=["lambda", "tensor", "object array"],
+)
+def test_values_that_cannot_be_saved(value, message):
+    with pytest.raises(SpecError, match=message):
+        encode(value)
+
+
+# --------------------------------------------------------------------------
+# Objects: the same-name rule
+
+
+@pytest.mark.parametrize(
+    "obj",
+    [
+        torch.nn.L1Loss(reduction="sum"),
+        PSNR(),
+        HAARPsi(C=10.0),
+    ],
+    ids=lambda o: type(o).__name__,
+)
+def test_losses_and_metrics(obj):
+    rebuilt = through_json(obj)
+    assert type(rebuilt) is type(obj)
+    public = lambda o: {k: v for k, v in vars(o).items() if not k.startswith("_")}
+    assert public(rebuilt) == public(obj)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda p: torch.optim.Adam(p, lr=1e-4, betas=(0.5, 0.9)),
+        lambda p: torch.optim.SGD(p, lr=0.1, momentum=0.9),
+    ],
+    ids=["Adam", "SGD"],
+)
+def test_optimizers_get_their_parameters_when_built(make):
+    net = torch.nn.Linear(2, 2)
+    optimizer = make(net.parameters())
+    spec = json.loads(json.dumps(to_spec(optimizer)))
+    rebuilt = build(spec, params=net.parameters())
+    assert type(rebuilt) is type(optimizer)
+    assert rebuilt.defaults == optimizer.defaults
+
+
+class KeepsItsArguments:
+    def __init__(self, size, scale=1.0, device=None):
+        self.size = size
+        self.scale = scale
+        self.device = device
+
+
+class RenamesItsArgument:
+    def __init__(self, size):
+        self.n = size
+
+
+class SaysItsArguments(RenamesItsArgument):
+    def spec_kwargs(self):
+        return {"size": self.n}
+
+
+def test_same_name_rule():
+    spec = to_spec(KeepsItsArguments((3, 4), scale=2.0, device="cpu"))
+    assert spec["_target_"] == "pytests.test_spec.KeepsItsArguments"
+    assert "device" not in spec  # where it runs, not what it is
+    rebuilt = build(spec, allow=["pytests."])
+    assert rebuilt.size == (3, 4) and rebuilt.scale == 2.0
+
+    with pytest.raises(SpecError, match="doesn't keep its argument 'size'"):
+        to_spec(RenamesItsArgument(3))
+
+    rebuilt = build(to_spec(SaysItsArguments(3)), allow=["pytests."])
+    assert type(rebuilt) is SaysItsArguments and rebuilt.n == 3
+
+
+# --------------------------------------------------------------------------
+# What a spec may run
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"_target_": "os.system", "_args_": ["echo unsafe"]},
+        {"_target_": "torch.load", "_args_": ["model.pt"]},
+        {"_target_": "pytests.test_spec.KeepsItsArguments", "size": 1},
+    ],
+    ids=["os.system", "torch.load", "not allowed"],
+)
+def test_targets_outside_the_allowed_modules_are_refused(spec):
+    with pytest.raises(SpecError, match="not in the modules"):
+        build(spec)
+
+
+# --------------------------------------------------------------------------
+# Models saved and loaded
+
+
+def save(model, path, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # no dataset/training/geometry given
+        model.save(path, **kwargs)
+
+
+def small_geometry():
+    operator_params = Geometry.default_parameters()
+    operator_params.image_shape = [1, 16, 16]
+    return operator_params
+
+
+@pytest.mark.parametrize(
+    "make",
+    [DnCNN, GSD],
+    ids=lambda c: c.__name__,
+)
+def test_lionmodel_load_builds_the_saved_class(tmp_path, make):
+    torch.manual_seed(0)
+    model = make().eval()
+    save(model, tmp_path / "model")
+    loaded, options, _ = LIONmodel.load(tmp_path / "model", supress_warnings=True)
+    loaded = loaded.cpu().eval()
+    assert type(loaded) is make
+    assert options.model_name == make.__name__
+    assert same(model.model_parameters, loaded.model_parameters) == []
+    x = torch.rand(1, 1, 16, 16)
+    with torch.no_grad():
+        torch.testing.assert_close(loaded(x), model(x))
+
+
+def test_data_metadata_comes_back(tmp_path):
+    """The geometry, dataset and training parameters given to save()."""
+    dataset = parameter(name="test", I0={1: 290, 2: 100}, angles=(0, 90))
+    training = LIONParameter(epochs=3, inner=LIONParameter(lr=1e-3))
+    save(
+        DnCNN(),
+        tmp_path / "model",
+        operator_params=small_geometry(),
+        dataset=dataset,
+        training=training,
+    )
+    _, options, _ = DnCNN.load(tmp_path / "model", supress_warnings=True)
+    assert same(options.dataset_params, dataset) == []
+    assert same(options.training, training) == []
+    assert same(options.operator_params, small_geometry()) == []
+
+
+class LocalModel(DnCNN):
+    """A model class outside LION."""
+
+
+def test_own_model_classes(tmp_path):
+    save(LocalModel(), tmp_path / "model")
+    with pytest.raises(SpecError, match="not in the modules"):
+        LIONmodel.load(tmp_path / "model", supress_warnings=True)
+    loaded, _, _ = LIONmodel.load(
+        tmp_path / "model", supress_warnings=True, allow=["pytests."]
+    )
+    assert type(loaded) is LocalModel
+    loaded, _, _ = LocalModel.load(tmp_path / "model", supress_warnings=True)
+    assert type(loaded) is LocalModel
+
+
+# --------------------------------------------------------------------------
+# instantiate(): the saved model with new weights
+
+
+def dncnn_with_other_parameters():
+    params = DnCNN.default_parameters()
+    params.blocks = 4
+    return DnCNN(params)
+
+
+@pytest.mark.parametrize("given", ["path", "dict", "spec"])
+def test_instantiate_makes_the_saved_model_untrained(tmp_path, given):
+    torch.manual_seed(0)
+    model = dncnn_with_other_parameters()
+    save(model, tmp_path / "model")
+    saved = json.loads((tmp_path / "model.lion.json").read_text())
+    source = {
+        "path": tmp_path / "model",
+        "pt": str(tmp_path / "model.pt"),
+        "json": tmp_path / "model.lion.json",
+        "dict": saved,
+        "spec": saved["model"],
+    }[given]
+    made = LIONmodel.instantiate(source)
+    assert type(made) is DnCNN
+    assert same(model.model_parameters, made.model_parameters) == []
+    weights, new = model.state_dict(), made.state_dict()
+    assert weights.keys() == new.keys()
+    assert not all(torch.equal(weights[k], new[k]) for k in weights)
+
+
+def test_file_from_a_newer_lion(tmp_path):
+    save(DnCNN(), tmp_path / "model")
+    path = tmp_path / "model.lion.json"
+    saved = json.loads(path.read_text())
+    saved["lion_format"] = 99
+    resave(path, saved)  # as another version of LION writes it
+    with pytest.raises(ValueError, match="format 99"):
+        DnCNN.load(tmp_path / "model", supress_warnings=True)
+
+
+def test_saved_file_with_a_removed_parameter_loads_with_a_warning(tmp_path):
+    """E.g. a parameter a model no longer has: the file still loads."""
+    save(DnCNN(), tmp_path / "model")
+    path = tmp_path / "model.lion.json"
+    saved = json.loads(path.read_text())
+    saved["model"]["model_parameters"]["lambda_primal"] = 0.1
+    resave(path, saved)  # as another version of LION writes it
+    with pytest.warns(UserWarning, match="lambda_primal"):
+        loaded, _, _ = DnCNN.load(tmp_path / "model", supress_warnings=True)
+    assert isinstance(loaded, DnCNN)
+
+
+# --------------------------------------------------------------------------
+# The weights file (.pt): read with torch's safe loader
+
+
+def test_pt_holds_only_safe_contents(tmp_path):
+    model = DnCNN()
+    optimiser = torch.optim.Adam(model.parameters())
+    model(torch.rand(1, 1, 8, 8)).sum().backward()
+    optimiser.step()
+    save_kwargs = dict(
+        dataset=LIONParameter(name="x"), operator_params=small_geometry()
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model.save_checkpoint(
+            tmp_path / "checkpoint",
+            epoch=np.int64(3),
+            loss=np.array([0.5, 0.4, 0.3]),
+            optimizer=optimiser,
+            training_param=LIONParameter(lr=1e-3),
+            **save_kwargs,
+        )
+    # torch's own safe loader, with nothing extra allowed
+    data = torch.load(tmp_path / "checkpoint.pt", weights_only=True)
+    assert set(data) == {
+        "model_state_dict",
+        "optimizer_state_dict",
+        "epoch",
+        "loss",
+        "initial_random_state",  # torch's random state when the model was made
+        "metadata_sha256",  # the .json's hash: it was saved with this .pt
+    }
+    assert data["epoch"] == 3 and data["loss"] == [0.5, 0.4, 0.3]
+    assert data["initial_random_state"].dtype == torch.uint8
+
+
+def test_an_edited_file_warns(tmp_path):
+    """A file LION wrote holds its content's hash, and a model's .pt the hash
+    of its .json: an edit, or a .json from another save, gives a warning;
+    rewriting it unchanged (other indentation, key order) doesn't."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # saved without data or training
+        DnCNN().save(tmp_path / "model")
+        DnCNN().save(tmp_path / "other", dataset=LIONParameter(name="other"))
+    path = tmp_path / "model.lion.json"
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(reversed(list(saved.items())))))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        LIONmodel.load(tmp_path / "model")
+    saved["model"]["model_parameters"]["blocks"] = 3
+    path.write_text(json.dumps(saved))
+    with pytest.warns(UserWarning, match="changed after LION wrote it"):
+        spec.read(path)
+    path.write_text((tmp_path / "other.lion.json").read_text())
+    with pytest.warns(UserWarning, match="isn't the metadata saved with"):
+        LIONmodel.load(tmp_path / "model")

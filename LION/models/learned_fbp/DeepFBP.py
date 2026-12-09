@@ -1,59 +1,56 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Andrea Sainz Bear
+# =============================================================================
 from LION.models.LIONmodel import LIONmodel, LIONModelParameter, ModelInputType
 
-from LION.utils.math import power_method
 from LION.utils.parameter import LIONParameter
-import LION.CTtools.ct_geometry as ct
-import LION.CTtools.ct_utils as ct_utils
-import LION.utils.utils as ai_utils
-#new
+import LION.operators.ct.ct_geometry as ct
 
 
 import torch
-from torch.nn import Module, Sequential, Conv1d, Conv2d, BatchNorm1d, PReLU, ReLU, Parameter, Hardtanh
+from torch.nn import (
+    Module,
+    Sequential,
+    Conv1d,
+    Conv2d,
+    BatchNorm1d,
+    PReLU,
+    ReLU,
+    Parameter,
+)
 from torch.nn.functional import pad
-import matplotlib.pyplot as plt
-import tomosipo as ts
-from tomosipo.torch_support import to_autograd
-import json
-#from model import ModelBase
+from LION.utils.citation import citation
+
+# from model import ModelBase
 
 
 class LearnableFilter(Module):
-    """
-    Learnable frequency-domain filter module for CT sinograms.
-    This module replaces traditional filters like Ram-Lak with trainable parameters
-    in the frequency domain. It supports shared or per-angle filters.
-    Args:
-        init_filter (torch.Tensor):     
-            Initial 1D filter in the frequency domain.
-        per_angle (bool):   
-            If True, uses one filter per angle.
-        num_angles (int, optional):     
-            Required if per_angle=True.
-    """
+    """A learnable filter of the projections, applied in the frequency domain
+    (it replaces FBP's ramp filter): ``init_filter`` (its initial frequency
+    response), one shared by every angle, or one per angle (``per_angle``, with
+    ``num_angles``)."""
 
     def __init__(self, init_filter, per_angle=False, num_angles=None):
         super().__init__()
         self.per_angle = per_angle
 
         if per_angle:
-            assert num_angles is not None, "num_angles must be provided when per_angle=True"
-            filters = torch.stack([init_filter.clone().detach() for _ in range(num_angles)])
+            if num_angles is None:
+                raise ValueError("num_angles must be provided when per_angle=True")
+            filters = torch.stack(
+                [init_filter.clone().detach() for _ in range(num_angles)]
+            )
             self.register_parameter("weights", Parameter(filters))
         else:
             filters = torch.stack([init_filter.clone().detach()])  # shape: (1, D)
             self.register_parameter("weights", Parameter(filters))
 
-
     def forward(self, x):
-        """
-        Applies the learnable frequency filter to each projection.
-        Args:
-            x (Tensor): 
-                Input sinogram of shape [B, A, D], where B = batch size, A = number of angles, D = number of detectors.
-        Returns:
-            Tensor: Filtered sinogram of the same shape.
-        """
+        """The projections ``x`` (B, angles, detectors) filtered, each along
+        the detector."""
 
         ftt1d = torch.fft.fft(x, dim=-1)
         if self.per_angle:
@@ -65,72 +62,67 @@ class LearnableFilter(Module):
 
 
 class IntermediateResidualBlock(Module):
-    """
-    Depthwise 1D residual block used for angular interpolation.
-    Each channel is processed independently (depthwise convolution),
-    allowing flexible angle-wise feature transformation.
-    Args:
-        channels (int): 
-            Number of input/output channels (must match).
-    """
+    """A residual block of the interpolation network: a depthwise 1D
+    convolution along the detector, batch normalisation and PReLU, each
+    projection on its own (as in DeepFBP)."""
 
     def __init__(self, channels):
         super().__init__()
         self.block = Sequential(
-            Conv1d(channels, channels, kernel_size=3, padding=1, groups=channels, bias=True),
+            Conv1d(
+                channels, channels, kernel_size=3, padding=1, groups=channels, bias=True
+            ),
             BatchNorm1d(channels),
-            PReLU()
+            PReLU(),
         )
 
     def forward(self, x):
+        """``x`` plus the block of it."""
         return x + self.block(x)
 
 
 class DenoisingResidualBlock(Module):
-    """
-    2D residual block for image denoising.
-    """
+    """A 2D residual block of the denoiser: two 3x3 convolutions with a ReLU
+    between them, added to the input."""
 
     def __init__(self, channels):
         super().__init__()
         self.block = Sequential(
             Conv2d(channels, channels, kernel_size=3, padding=1, bias=True),
             ReLU(inplace=True),
-            Conv2d(channels, channels, kernel_size=3, padding=1, bias=True)
+            Conv2d(channels, channels, kernel_size=3, padding=1, bias=True),
         )
 
     def forward(self, x):
+        """``x`` plus the block of it."""
         return x + self.block(x)
 
 
 class DeepFBPNetwork(LIONmodel):
-    """
-    Deep Filtered Backprojection Network for CT reconstruction.
-    Pipeline:
-        - Learnable frequency filter (Ram-Lak based init)
-        - Angular interpolation via depthwise convolutions
-        - Differentiable backprojection (Tomosipo)
-        - Residual CNN-based denoiser
-    Args:
-        num_detectors (int):    
-            Number of detector bins.
-        num_angles (int):   
-            Number of projection angles.
-        A (ts.Operator):    
-            Tomosipo projection operator.
-        filter_type (str):  
-            Either 'Filter I' (shared) or per-angle.
-        device (torch.device):  
-            Computation device.
-    """
+    """DeepFBP (Tan et al., 2024): FBP with learned parts. A learnable filter
+    (initially Ram-Lak), an interpolation network (1D convolutions along the
+    detector, each projection on its own), a differentiable backprojection
+    (normalised by the backprojection of ones), and a residual CNN denoiser
+    with a ReLU output. CT only. Takes the measurements (B, 1, angles,
+    detectors).
 
-    def __init__(self,geometry:ct.Geometry,model_parameters: LIONParameter = None):
-        super().__init__(model_parameters, geometry)
-        self._make_operator()
+    ``model_parameters`` (``default_parameters()``):
 
+    - ``filter_type``: "Filter I" (one filter for every angle) or anything else
+      (one filter per angle);
+    - ``fft_padding_twice_detectors``: the projections zero-padded to at least
+      twice the detectors before filtering (True);
+    - ``normalizer``: divide the backprojection by the backprojection of ones
+      (True)."""
 
-        self.num_detectors = geometry.detector_shape[1]
-        self.num_angles_ = len(geometry.angles)
+    def __init__(
+        self, operator_params: ct.Geometry, model_parameters: LIONParameter = None
+    ):
+        super().__init__(model_parameters, operator_params)
+        self._make_operator(autograd=True)
+
+        self.num_detectors = operator_params.detector_shape[1]
+        self.num_angles_ = len(operator_params.angles)
 
         # Padding to reach power-of-two size for FFT
         self.projection_size_padded = self.compute_projection_size_padded()
@@ -141,17 +133,23 @@ class DeepFBPNetwork(LIONmodel):
         if self.model_parameters.filter_type == "Filter I":
             self.learnable_filter = LearnableFilter(ram_lak, per_angle=False)
         else:
-            self.learnable_filter = LearnableFilter(ram_lak, per_angle=True, num_angles=self.num_angles_)
+            self.learnable_filter = LearnableFilter(
+                ram_lak, per_angle=True, num_angles=self.num_angles_
+            )
 
         # Interpolation blocks
         self.interpolator_1 = IntermediateResidualBlock(1)
         self.interpolator_2 = IntermediateResidualBlock(1)
         self.interpolator_3 = IntermediateResidualBlock(1)
-        self.interpolator_conv = Conv1d(1, 1, kernel_size=3, padding=1, bias = False)
+        self.interpolator_conv = Conv1d(1, 1, kernel_size=3, padding=1, bias=False)
 
         # Tomosipo normalization map (1s projection)
-        sinogram_ones = torch.ones((1,1, self.num_angles_, self.num_detectors),device=torch.cuda.current_device())
-        self.tomosipo_normalizer = self.AT(sinogram_ones) + 1e-6  # Avoid division by zero in normalization
+        sinogram_ones = torch.ones((1, 1, self.num_angles_, self.num_detectors))
+        self.register_buffer(
+            "tomosipo_normalizer",
+            self.op.adjoint(sinogram_ones) + 1e-6,
+            persistent=False,
+        )  # Avoid division by zero in normalization
 
         # Denoising blocks
         self.denoising_conv_1 = Conv2d(1, 64, kernel_size=1)
@@ -161,21 +159,24 @@ class DeepFBPNetwork(LIONmodel):
         self.denoising_res_3 = DenoisingResidualBlock(64)
         self.denoising_output = Sequential(
             Conv2d(64, 1, kernel_size=3, padding=1),
-            Hardtanh(0, 1)
+            ReLU(),  # non-negative attenuation; no upper bound
         )
 
-
     def compute_projection_size_padded(self):
-        """
-        Computes the next power-of-two padding size to avoid aliasing.
-        """
-
-        return 2 ** int(torch.ceil(torch.log2(torch.tensor(self.num_detectors, dtype=torch.float32))).item())
+        """The FFT length of the filter: the next power of two of at least
+        twice the number of detectors, so filtering isn't circular
+        (``fft_padding_twice_detectors``; False: of the number of detectors, as
+        older versions did)."""
+        n = self.num_detectors
+        if self.model_parameters.fft_padding_twice_detectors:
+            n = 2 * n
+        return 2 ** int(
+            torch.ceil(torch.log2(torch.tensor(n, dtype=torch.float32))).item()
+        )
 
     def ram_lak_filter(self, size):
-        """
-        Generates Ram-Lak filter directly in frequency domain.
-        """
+        """The Ram-Lak (ramp) filter of FFT length ``size``, in the frequency
+        domain: the learnable filter's initial value."""
 
         steps = int(size / 2 + 1)
         ramp = torch.linspace(0, 1, steps, dtype=torch.float32)
@@ -183,43 +184,28 @@ class DeepFBPNetwork(LIONmodel):
         f = torch.cat([ramp, down[:-2]])
         return f
 
-    #new
     @staticmethod
     def default_parameters():
-        DFBP_params= LIONModelParameter()
-        DFBP_params.filter_type= "Filter I"
-        DFBP_params.mode = "ct"
+        """One shared filter, padded FFT, normalised backprojection (see the
+        class)."""
+        DFBP_params = LIONModelParameter()
+        DFBP_params.filter_type = "Filter I"
         DFBP_params.model_input_type = ModelInputType.SINOGRAM
+        # zero-pad the projections to >= 2x the detectors before the FFT filter
+        DFBP_params.fft_padding_twice_detectors = True
         DFBP_params.normalizer = True
         return DFBP_params
-    #new
-
-
-
 
     def forward(self, x):
-        """
-        Runs a forward pass through the DeepFBP pipeline.
-        Steps:
-            1. Apply learnable frequency-domain filter.
-            2. Perform angular interpolation via 1D convolutions.
-            3. Apply differentiable backprojection using Tomosipo.
-            4. Normalize projection output.
-            5. Apply residual 2D CNN denoising network.
-        Args:
-            x (Tensor): 
-                Input sinogram of shape [B, 1, A, D].
-        Returns:
-            Tensor: 
-                Reconstructed image tensor of shape [B, 1, H, W], with pixel values in [0, 1].
-        """
+        """The reconstructions (B, 1, H, W), non-negative, of the sinograms
+        ``x`` (B, 1, angles, detectors): filter, interpolation, backprojection,
+        denoising."""
 
         # Initial shape: [B, 1, A, D]
         x = x.squeeze(1)  # [B, A, D]
         x = pad(x, (0, self.padding), mode="constant", value=0)
         x = self.learnable_filter(x)
-        x = x[..., :self.num_detectors]  # Remove padding
-
+        x = x[..., : self.num_detectors]  # Remove padding
 
         # Interpolation network
         x = x.reshape(-1, 1, self.num_detectors)
@@ -232,13 +218,11 @@ class DeepFBPNetwork(LIONmodel):
         x = x.view(-1, self.num_angles_, self.num_detectors).unsqueeze(1)
 
         # Differentiable backprojection
-        img = self.AT(x)
+        img = self.op.adjoint(x)
 
-        #normlise images
+        # normlise images
         if self.model_parameters.normalizer == True:
             img = img / self.tomosipo_normalizer
-
-
 
         # Denoising network
         x = self.denoising_conv_1(img)
@@ -249,3 +233,23 @@ class DeepFBPNetwork(LIONmodel):
         x = self.denoising_output(x)
 
         return x
+
+    @staticmethod
+    def cite(cite_format="bib"):
+        """Where DeepFBP comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
+            @article{tan2024deepfbp,
+            title={Deep Filtered Back Projection for CT Reconstruction},
+            author={Tan, X. and Liu, Xuan and Xiang, Kai and Wang, Jing and Tan, Shan},
+            journal={IEEE Access},
+            volume={12},
+            year={2024},
+            doi={10.1109/ACCESS.2024.3357355}
+            }
+            """,
+            mla="""
+            Tan, X., Xuan Liu, Kai Xiang, Jing Wang, and Shan Tan. "Deep Filtered Back Projection for CT Reconstruction." IEEE Access 12 (2024).
+            """,
+        )

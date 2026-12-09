@@ -1,28 +1,26 @@
-# This file is part of AItomotools library
-# License : BSD-3
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
 #
 # Author  : Ander Biguri
-# Modifications: -
 # =============================================================================
 
+from typing import Optional
 from warnings import warn
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torchdiffeq import odeint, odeint_adjoint
-from ts_algorithms import fdk
-import LION.CTtools.ct_geometry as ct
 
 from LION.models.LIONmodel import LIONmodel, LIONModelParameter, ModelInputType
-from LION.utils.parameter import LIONParameter
+from LION.utils.parameter import LIONParameter, OperatorParameters
+from LION.utils.citation import citation
 
 # Implementation of: continuous version of FBPConvNet
 
 
 class InitialVelocity(nn.Module):
-    """
-    Initial velocity for second order ODE
-    """
+    """The initial velocity of a second-order neural ODE, from the initial
+    position."""
 
     def __init__(self, channels: int):
         super(InitialVelocity, self).__init__()
@@ -37,14 +35,15 @@ class InitialVelocity(nn.Module):
         )
 
     def forward(self, x0):
+        """The ODE's state at time 0: the position ``x0`` and its velocity,
+        along the channels."""
         out = self.initial_velocity(x0)
         return torch.cat((x0, out), dim=1)
 
 
 class ConvSODEFunc(nn.Module):
-    """
-    Second order ODE block
-    """
+    """The right-hand side of a second-order neural ODE: the state is
+    (position, velocity) along the channels."""
 
     def __init__(self, channels, relu_type="ReLU", relu_last=True, kernel_size=3):
         super(ConvSODEFunc, self).__init__()
@@ -72,6 +71,7 @@ class ConvSODEFunc(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, t, x):
+        """The state's derivative at ``x``: (velocity, acceleration)."""
         cutoff = int(x.shape[1] / 2)
         z = x[:, :cutoff]
         v = x[:, cutoff:]
@@ -81,25 +81,28 @@ class ConvSODEFunc(nn.Module):
 
 
 class ODEBlock(nn.Module):
+    """Solves the neural ODE ``odefunc`` from time 0 to 1 (torchdiffeq)."""
+
     def __init__(
         self,
         odefunc: nn.Module,
         tol: float = 1e-3,
         adjoint: bool = False,
+        solver: str = "rk4",
     ):
-        """
-        Args:
-            odefunc (nn.Module): the module to be evaluated
-            tol (float): tolerance for the ODE solver
-            adjoint (bool): whether to use the adjoint method for gradient calculation
-            max_num_steps (int): maximum number of steps for ODE solver
-        """
+        """``odefunc``: the ODE's right-hand side; ``tol``: the solver's
+        relative and absolute tolerance; ``adjoint``: gradients by the adjoint
+        method (less memory); ``solver``: a torchdiffeq method."""
         super(ODEBlock, self).__init__()
         self.adjoint = adjoint
         self.odefunc = odefunc
         self.tol = tol
+        self.solver = solver
 
-    def forward(self, x, eval_times=None, solver="rk4"):
+    def forward(self, x, eval_times=None, solver=None):
+        """The ODE's solution at time 1 from ``x`` (or at each of
+        ``eval_times``), with ``solver`` (the block's if None)."""
+        solver = self.solver if solver is None else solver
         # Forward pass corresponds to solving ODE, so reset number of function
         # evaluations counter
         self.odefunc.nfe = 0
@@ -135,6 +138,9 @@ class ODEBlock(nn.Module):
 
 
 class ConvODEFunc(nn.Module):
+    """The right-hand side of a first-order neural ODE: convolutions through
+    the ``channels`` listed, with batch normalisation and ``relu_type``."""
+
     def __init__(self, channels, relu_type="ReLU", relu_last=True, kernel_size=3):
         super(ConvODEFunc, self).__init__()
         # input parsing:
@@ -162,6 +168,7 @@ class ConvODEFunc(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, t, x):
+        """dx/dt at ``x`` (``t`` unused: autonomous)."""
         self.nfe += 1
         return self.block(x)
 
@@ -174,6 +181,7 @@ class Down(nn.Module):
         self.pool = nn.Sequential(nn.MaxPool2d(2))
 
     def forward(self, x):
+        """``x`` halved in size (max pooling)."""
         return self.pool(x)
 
 
@@ -203,109 +211,75 @@ class Up(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, x):
+        """``x`` doubled in size (transposed convolution)."""
         return self.block(x)
 
 
-class cFBPConvNet(LIONmodel.LIONmodel):
+class cFBPConvNet(LIONmodel):
+    """Continuous FBPConvNet: FBPConvNet with every convolution block replaced
+    by a neural ODE block. Takes the FDK reconstruction as input (IMAGE) and
+    returns input + residual, like FBPConvNetImage."""
+
     def __init__(
         self,
-        geometry_parameters: ct.Geometry,
+        operator_params: Optional[OperatorParameters] = None,
         model_parameters: LIONParameter = None,
     ):
 
         warn(
-            "cFBPConvNet has not been succesfully tested yet, use with caution. \n If you manage to get it working, contact the authors."
+            "cFBPConvNet has not been trained and validated in LION yet, use with caution. \n If you manage to get it working, contact the authors."
         )
-        super().__init__(model_parameters, geometry_parameters)
-        self._make_operator()
+        super().__init__(model_parameters, operator_params)
 
         self.second_order = self.model_parameters.do_second_order
         self.solver = self.model_parameters.solver
-
-        # continuous version of FBPConvNet:
         if self.second_order:
-            self.initial_velocity = InitialVelocity(
-                self.model_parameters.down_1_channels
+            # The state of a second-order ODE is (z, v), with twice the channels;
+            # ConvSODEFunc and InitialVelocity are not built for that yet.
+            raise NotImplementedError(
+                "The second-order (do_second_order=True) cFBPConvNet is not implemented yet."
             )
-            # Down blocks
-            ode_d1 = ConvSODEFunc(
-                channels=self.model_parameters.down_1_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d2 = ConvSODEFunc(
-                channels=self.model_parameters.down_2_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d3 = ConvSODEFunc(
-                channels=self.model_parameters.down_3_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d4 = ConvSODEFunc(
-                channels=self.model_parameters.down_4_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            # "latent space"
-            ode_bottom = ConvSODEFunc(
-                channels=self.model_parameters.latent_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            # Up blocks
-            ode_u1 = ConvSODEFunc(
-                channels=self.model_parameters.up_1_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u2 = ConvSODEFunc(
-                channels=self.model_parameters.up_2_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u3 = ConvSODEFunc(
-                channels=self.model_parameters.up_3_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u4 = ConvSODEFunc(
-                channels=self.model_parameters.up_4_channels,
-                relu_type=self.model_parameters.activation,
-            )
-        else:
-            # Down blocks
-            ode_d1 = ConvODEFunc(
-                channels=self.model_parameters.down_1_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d2 = ConvODEFunc(
-                channels=self.model_parameters.down_2_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d3 = ConvODEFunc(
-                channels=self.model_parameters.down_3_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_d4 = ConvODEFunc(
-                channels=self.model_parameters.down_4_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            # "latent space"
-            ode_bottom = ConvODEFunc(
-                channels=self.model_parameters.latent_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            # Up blocks
-            ode_u1 = ConvODEFunc(
-                channels=self.model_parameters.up_1_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u2 = ConvODEFunc(
-                channels=self.model_parameters.up_2_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u3 = ConvODEFunc(
-                channels=self.model_parameters.up_3_channels,
-                relu_type=self.model_parameters.activation,
-            )
-            ode_u4 = ConvODEFunc(
-                channels=self.model_parameters.up_4_channels,
-                relu_type=self.model_parameters.activation,
-            )
+
+        # continuous version of FBPConvNet (first order):
+        # Down blocks
+        ode_d1 = ConvODEFunc(
+            channels=self.model_parameters.down_1_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_d2 = ConvODEFunc(
+            channels=self.model_parameters.down_2_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_d3 = ConvODEFunc(
+            channels=self.model_parameters.down_3_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_d4 = ConvODEFunc(
+            channels=self.model_parameters.down_4_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        # "latent space"
+        ode_bottom = ConvODEFunc(
+            channels=self.model_parameters.latent_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        # Up blocks
+        ode_u1 = ConvODEFunc(
+            channels=self.model_parameters.up_1_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_u2 = ConvODEFunc(
+            channels=self.model_parameters.up_2_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_u3 = ConvODEFunc(
+            channels=self.model_parameters.up_3_channels,
+            relu_type=self.model_parameters.activation,
+        )
+        ode_u4 = ConvODEFunc(
+            channels=self.model_parameters.up_4_channels,
+            relu_type=self.model_parameters.activation,
+        )
 
         self.input_1x1_conv = nn.Conv2d(
             in_channels=1,
@@ -316,6 +290,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_d1,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.conv_down1_2 = nn.Conv2d(
             in_channels=self.model_parameters.down_1_channels[-1],
@@ -327,6 +302,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_d2,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.conv_down2_3 = nn.Conv2d(
             in_channels=self.model_parameters.down_2_channels[-1],
@@ -338,6 +314,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_d3,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.conv_down3_4 = nn.Conv2d(
             in_channels=self.model_parameters.down_3_channels[-1],
@@ -349,6 +326,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_d4,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.conv_down4_bottom = nn.Conv2d(
             in_channels=self.model_parameters.down_4_channels[-1],
@@ -360,6 +338,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_bottom,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.up_1 = Up(
             [
@@ -377,6 +356,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_u1,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.up_2 = Up(
             [
@@ -394,6 +374,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_u2,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.up_3 = Up(
             [
@@ -411,6 +392,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_u3,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.up_4 = Up(
             [
@@ -424,6 +406,7 @@ class cFBPConvNet(LIONmodel.LIONmodel):
             ode_u4,
             tol=self.model_parameters.tol,
             adjoint=self.model_parameters.ode_adjoint,
+            solver=self.solver,
         )
         self.conv_up4_last = nn.Conv2d(
             in_channels=self.model_parameters.up_4_channels[-1] * 2,
@@ -441,8 +424,15 @@ class cFBPConvNet(LIONmodel.LIONmodel):
 
     @staticmethod
     def default_parameters():
+        """FBPConvNet's channels, each block a neural ODE (its input lifted by
+        a 1x1 convolution), and the ODEs' settings:
+
+        - ``tol``: the solver's tolerance (1e-3);
+        - ``ode_adjoint``: gradients by the adjoint method (False);
+        - ``do_second_order``: second-order ODEs (False; not implemented yet);
+        - ``solver``: a torchdiffeq method ("rk4")."""
         params = LIONModelParameter()
-        params = ModelInputType.IMAGE
+        params.model_input_type = ModelInputType.IMAGE
         params.down_1_channels = [64, 64, 64, 64]
         params.down_2_channels = [128, 128, 128]
         params.down_3_channels = [256, 256, 256]
@@ -459,44 +449,35 @@ class cFBPConvNet(LIONmodel.LIONmodel):
 
         params.activation = "ReLU"
 
-        params.tol = (1e-3,)
-        params.ode_adjoint = (False,)
-        params.do_second_order = (False,)
-        params.solver = ("rk4",)
+        params.tol = 1e-3
+        params.ode_adjoint = False
+        params.do_second_order = False
+        params.solver = "rk4"
         return params
 
     @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print(" Jin, Kyong Hwan, et al.")
-            print('"Continuous Learned Primal Dual"')
-            print("\x1B[3m ArXiv \x1B[0m")
-            print("(2024): 2405.02478.")
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where cFBPConvNet comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{runkel2024continuous,
             title={Continuous Learned Primal Dual},
-            author={Runkel, Christina and Biguri, Ander and Sch{\"o}nlieb, Carola-Bibiane},
+            author={Runkel, Christina and Biguri, Ander and Sch{\\"o}nlieb, Carola-Bibiane},
             journal={arXiv preprint arXiv:2405.02478},
             year={2024}
-            }"""
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+            }
+            """,
+            mla="""
+            Runkel, Christina, Ander Biguri, and Carola-Bibiane Schönlieb.
+            "Continuous Learned Primal Dual"
+             ArXiv 
+            (2024): 2405.02478.
+            """,
+        )
 
     def forward(self, x):
-        B, C, W, H = x.shape
-
-        image = x.new_zeros(B, 1, *self.geo.image_shape[1:])
-        for i in range(B):
-            aux = fdk(self.op, x[i, 0])
-            aux = torch.clip(aux, min=0)
-            image[i] = aux
-
-        if self.second_order:
-            x = self.initial_velocity(x)
+        """x: FDK reconstructions, (B, 1, H, W)."""
         inp = self.input_1x1_conv(x)
         block_1_res = self.block_1_down(inp)
         block_2_res = self.block_2_down(self.down_1(self.conv_down1_2(block_1_res)))

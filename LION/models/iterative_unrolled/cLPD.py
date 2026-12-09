@@ -1,39 +1,24 @@
-# This file is part of AItomotools library
-# License : BSD-3
+# This file is part of LION library
+# License : GPL-3
 #
-# Author  : Ander Biguri & Christina Runkel
+# Author  : Ander Biguri, Christina Runkel
 # Modifications: -
 # =============================================================================
 
 
-from LION.models.LIONmodel import LIONmodel, LIONModelParameter, ModelInputType
-
-from LION.utils.math import power_method
-from LION.utils.parameter import LIONParameter
-import LION.CTtools.ct_geometry as ct
-
-# import LION.CTtools.ct_utils as ct_utils
-# import LION.utils.utils as ai_utils
-
-import numpy as np
-
-from pathlib import Path
-import warnings
-
-# import tomosipo as ts
-from tomosipo.torch_support import to_autograd
-from ts_algorithms import fdk
+from LION.models.iterative_unrolled.LPD import LPD
+from LION.models.LIONmodel import LIONModelParameter, ModelInputType
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torchdiffeq import odeint, odeint_adjoint
+from LION.utils.citation import citation
 
 
 class ConvODEFunc(nn.Module):
-    """
-    First order ODE block
-    """
+    """The right-hand side of a first-order neural ODE: 3x3 convolutions
+    through the ``channels`` listed (with PReLUs, optional instance
+    normalisation)."""
 
     def __init__(self, layers: int, channels: list, instance_norm: bool = False):
         super(ConvODEFunc, self).__init__()
@@ -61,14 +46,15 @@ class ConvODEFunc(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, t, x):
+        """dx/dt at ``x`` (``t`` unused: autonomous); counts the evaluations
+        (``nfe``)."""
         self.nfe += 1
         return self.block(x)
 
 
 class InitialVelocity(nn.Module):
-    """
-    Initial velocity for second order ODE
-    """
+    """The initial velocity of a second-order neural ODE, from the initial
+    position: convolutions of ``channels`` channels."""
 
     def __init__(self, channels: int, instance_norm: bool = False):
         super(InitialVelocity, self).__init__()
@@ -90,13 +76,15 @@ class InitialVelocity(nn.Module):
             )
 
     def forward(self, x0):
+        """The ODE's state at time 0: the position ``x0`` and its velocity,
+        along the channels."""
         out = self.initial_velocity(x0)
         return torch.cat((x0, out), dim=1)
 
 
 class ConvSODEFunc(nn.Module):
-    """
-    Second order ODE block
+    """The right-hand side of a second-order neural ODE: the state is
+    (position, velocity) along the channels; the acceleration is a CNN of both.
     """
 
     def __init__(self, layers: int, channels: list, instance_norm: bool = False):
@@ -129,6 +117,7 @@ class ConvSODEFunc(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, t, x):
+        """The state's derivative at ``x``: (velocity, acceleration)."""
         cutoff = int(x.shape[1] / 2)
         z = x[:, :cutoff]
         v = x[:, cutoff:]
@@ -138,19 +127,17 @@ class ConvSODEFunc(nn.Module):
 
 
 class ODEBlock(nn.Module):
+    """Solves the neural ODE ``odefunc`` from time 0 to 1 (torchdiffeq)."""
+
     def __init__(
         self,
         odefunc: nn.Module,
         tol: float = 1e-3,
         adjoint: bool = False,
     ):
-        """
-        Args:
-            odefunc (nn.Module): the module to be evaluated
-            tol (float): tolerance for the ODE solver
-            adjoint (bool): whether to use the adjoint method for gradient calculation
-            max_num_steps (int): maximum number of steps for ODE solver
-        """
+        """``odefunc``: the ODE's right-hand side; ``tol``: the solver's
+        relative and absolute tolerance; ``adjoint``: gradients by the adjoint
+        method (less memory) instead of through the solver."""
         super(ODEBlock, self).__init__()
         self.adjoint = adjoint
         self.odefunc = odefunc
@@ -159,6 +146,9 @@ class ODEBlock(nn.Module):
     def forward(self, x, eval_times=None, solver="rk4"):
         # Forward pass corresponds to solving ODE, so reset number of function
         # evaluations counter
+        """The ODE's solution at time 1 from ``x`` (or at each of
+        ``eval_times``), with ``solver`` (a torchdiffeq method; rk4 by
+        default)."""
         self.odefunc.nfe = 0
 
         if eval_times is None:
@@ -192,6 +182,9 @@ class ODEBlock(nn.Module):
 
 
 class ContinuousDataProximal(nn.Module):
+    """cLPD's dual block: a 1x1 convolution in, a neural ODE (first or second
+    order), a 1x1 convolution out."""
+
     def __init__(
         self,
         layers: int,
@@ -202,15 +195,10 @@ class ContinuousDataProximal(nn.Module):
         solver: str = "rk4",
         instance_norm: bool = False,
     ):
-        """
-        Args:
-            layers(int): number of layers
-            channels (list): list of number of channels per layer
-            tol (float): tolerance to be used for ODE solver
-            adjoint (bool): whether to use the adjoint method to calculate the gradients
-            do_secon_order (bool): use second order ODE instead of first order if 'True'
-            solver (str): ODE solver to use
-        """
+        """``layers`` and ``channels``: as ``dataProximal``'s; ``tol``,
+        ``adjoint`` and ``solver``: the ODE's (``ODEBlock``);
+        ``do_secon_order``: a second-order ODE; ``instance_norm``: in the ODE's
+        convolutions."""
         super(ContinuousDataProximal, self).__init__()
         self.do_secon_order = do_secon_order
         self.solver = solver
@@ -238,6 +226,7 @@ class ContinuousDataProximal(nn.Module):
         )
 
     def forward(self, x):
+        """The block's update of the dual variables, from ``x``."""
         x = self.first_layer(x)
         if self.do_secon_order:
             x = self.initial_velocity(x)
@@ -246,6 +235,8 @@ class ContinuousDataProximal(nn.Module):
 
 
 class ContinuousRegProximal(nn.Module):
+    """cLPD's primal block: as ``ContinuousDataProximal``, on the primal side."""
+
     def __init__(
         self,
         layers: int,
@@ -256,14 +247,7 @@ class ContinuousRegProximal(nn.Module):
         solver: str = "rk4",
         instance_norm: bool = False,
     ):
-        """
-        layers(int): number of layers
-            channels (list): list of number of channels per layer
-            tol (float): tolerance to be used for ODE solver
-            adjoint (bool): whether to use the adjoint method to calculate the gradients
-            do_secon_order (bool): use second order ODE instead of first order if 'True'
-            solver (str): ODE solver to use
-        """
+        """As ``ContinuousDataProximal``'s."""
         super(ContinuousRegProximal, self).__init__()
         self.do_secon_order = do_secon_order
         self.solver = solver
@@ -291,6 +275,7 @@ class ContinuousRegProximal(nn.Module):
         )
 
     def forward(self, x):
+        """The block's update of the primal variables, from ``x``."""
         x = self.first_layer(x)
         if self.do_secon_order:
             x = self.initial_velocity(x)
@@ -298,101 +283,32 @@ class ContinuousRegProximal(nn.Module):
         return self.last_layer(x)
 
 
-class cLPD(LIONmodel):
-    """Learn Primal Dual network with continuous blocks"""
+class cLPD(LPD):
+    """Learned Primal Dual with continuous blocks (Runkel et al.): LPD whose
+    primal and dual blocks are neural ODEs."""
 
-    def __init__(
-        self,
-        geometry: ct.Geometry,
-        model_parameters: LIONParameter = None,
-    ):
-        if geometry is None:
-            raise ValueError("Geometry parameters required. ")
-
-        super().__init__(model_parameters, geometry)
-        # Pass all relevant parameters to internal storage.
-        # LIONmodel does this:
-        # self.geometry = geometry
-        # self.model_parameters = model_parameters
-
-        # Create layers per iteration
-        for i in range(self.model_parameters.n_iters):
-            self.add_module(
-                f"{i}_primal",
-                ContinuousRegProximal(
-                    layers=len(self.model_parameters.reg_channels) - 1,
-                    channels=self.model_parameters.reg_channels,
-                    do_secon_order=self.model_parameters.do_secon_order,
-                    instance_norm=self.model_parameters.instance_norm,
-                ),
-            )
-            self.add_module(
-                f"{i}_dual",
-                ContinuousDataProximal(
-                    layers=len(self.model_parameters.data_channels) - 1,
-                    channels=self.model_parameters.data_channels,
-                    do_secon_order=self.model_parameters.do_secon_order,
-                    instance_norm=self.model_parameters.instance_norm,
-                ),
-            )
-
-        # Create pytorch compatible operators and send them to aiutograd
-        self._make_operator()
-
-        # Define step size
-        if self.model_parameters.step_size is None:
-            print("Step size is None, computing it with power method")
-            # compute step size
-            self.model_parameters.step_size = 1 / power_method(self.op)
-
-        # Are we learning the step? (with the above initialization)
-        if self.model_parameters.learned_step:
-            # Enforce positivity by making it 10^step
-            if self.model_parameters.step_positive:
-                self.lambda_dual = nn.ParameterList(
-                    [
-                        nn.Parameter(
-                            torch.ones(1)
-                            * 10 ** np.log10(self.model_parameters.step_size)
-                        )
-                        for i in range(self.model_parameters.n_iters)
-                    ]
-                )
-                self.lambda_primal = nn.ParameterList(
-                    [
-                        nn.Parameter(
-                            torch.ones(1)
-                            * 10 ** np.log10(self.model_parameters.step_size)
-                        )
-                        for i in range(self.model_parameters.n_iters)
-                    ]
-                )
-            # Negatives OK
-            else:
-                self.lambda_dual = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.ones(1) * self.model_parameters.step_size)
-                        for i in range(self.model_parameters.n_iters)
-                    ]
-                )
-                self.lambda_primal = nn.ParameterList(
-                    [
-                        nn.Parameter(torch.ones(1) * self.model_parameters.step_size)
-                        for i in range(self.model_parameters.n_iters)
-                    ]
-                )
-        else:
-            self.lambda_dual = (
-                torch.ones(self.model_parameters.n_iters)
-                * self.model_parameters.step_size
-            )
-            self.lambda_primal = (
-                torch.ones(self.model_parameters.n_iters)
-                * self.model_parameters.step_size
-            )
+    def _iteration_blocks(self):
+        """The primal and dual blocks of one iteration: continuous (ODE)
+        blocks, first or second order (``do_secon_order``)."""
+        params = self.model_parameters
+        primal = ContinuousRegProximal(
+            layers=len(params.reg_channels) - 1,
+            channels=params.reg_channels,
+            do_secon_order=params.do_secon_order,
+            instance_norm=params.instance_norm,
+        )
+        dual = ContinuousDataProximal(
+            layers=len(params.data_channels) - 1,
+            channels=params.data_channels,
+            do_secon_order=params.do_secon_order,
+            instance_norm=params.instance_norm,
+        )
+        return primal, dual
 
     @staticmethod
     def default_parameters():
+        """LPD's parameters with 4-layer blocks, plus ``do_secon_order``
+        (second-order ODE blocks; False)."""
         params = LIONModelParameter()
         params.n_iters = 10
         params.data_channels = [7, 32, 32, 32, 5]
@@ -400,89 +316,49 @@ class cLPD(LIONmodel):
         params.learned_step = False
         params.step_size = None
         params.step_positive = False
-        params.mode = "ct"
         params.do_secon_order = False
         params.instance_norm = False
+        # project the second primal channel in the dual step, as in Adler & Oktem
+        params.dual_step_primal_channel = 1
         params.model_input_type = ModelInputType.SINOGRAM
         return params
 
     @staticmethod
     def continous_LPD_paper():
+        """The paper's cLPD (Runkel et al., 2024), as the code that trained it
+        (June 2024): 10 iterations of first-order ODE blocks with instance
+        normalisation, learned positive steps."""
         params = LIONModelParameter()
         params.n_iters = 10
         params.data_channels = [7, 32, 32, 32, 5]
         params.reg_channels = [6, 32, 32, 32, 5]
         params.learned_step = True
-        params.step_size = True
-        params.step_positive = False
-        params.mode = "ct"
+        params.step_size = None
+        params.step_positive = True
         params.do_secon_order = False
-        params.instance_norm = False
+        params.instance_norm = True
+        # project the second primal channel in the dual step, as in Adler & Oktem
+        params.dual_step_primal_channel = 1
         params.model_input_type = ModelInputType.SINOGRAM
         return params
 
     @staticmethod
-    def __dual_step(g, h, f, module):
-        x = torch.cat((h, f, g), dim=1)
-        out = module(x)
-        return h + out
-
-    @staticmethod
-    def __primal_step(f, update, module):
-        x = torch.cat((f, update), dim=1)
-        out = module(x)
-        return f + out
-
-    @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print(" Jin, Kyong Hwan, et al.")
-            print('"Continuous Learned Primal Dual"')
-            print("\x1B[3m ArXiv \x1B[0m")
-            print("(2024): 2405.02478.")
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where cLPD comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{runkel2024continuous,
             title={Continuous Learned Primal Dual},
-            author={Runkel, Christina and Biguri, Ander and Sch{\"o}nlieb, Carola-Bibiane},
+            author={Runkel, Christina and Biguri, Ander and Sch{\\"o}nlieb, Carola-Bibiane},
             journal={arXiv preprint arXiv:2405.02478},
             year={2024}
-            }"""
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
-
-    def forward(self, g):
-        """
-        g: sinogram input
-        """
-
-        B, C, W, H = g.shape
-
-        if C != 1:
-            raise NotImplementedError("Only 2D CT images supported")
-
-        if len(self.geometry.angles) != W or self.geometry.detector_shape[1] != H:
-            raise ValueError("geo description and sinogram size do not match")
-
-        # initialize parameters
-        h = g.new_zeros(B, 5, W, H)
-        f_primal = g.new_zeros(B, 5, *self.geometry.image_shape[1:])
-        for i in range(B):
-            aux = fdk(self.op, g[i, 0])
-            aux = torch.clip(aux, min=0)
-            for channel in range(5):
-                f_primal[i, channel] = aux
-
-        for i in range(self.model_parameters.n_iters):
-            primal_module = getattr(self, f"{i}_primal")
-            dual_module = getattr(self, f"{i}_dual")
-            f_dual = self.A(f_primal[:, :1])
-            h = self.__dual_step(g, h, f_dual, dual_module)
-
-            update = self.lambda_dual[i] * self.AT(h[:, :1])
-            f_primal = self.__primal_step(f_primal, update, primal_module)
-
-        return f_primal[:, 0:1]
+            }
+            """,
+            mla="""
+            Runkel, Christina, Ander Biguri, and Carola-Bibiane Schönlieb.
+            "Continuous Learned Primal Dual"
+             ArXiv 
+            (2024): 2405.02478.
+            """,
+        )

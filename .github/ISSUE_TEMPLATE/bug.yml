@@ -1,0 +1,26 @@
+name: Bug
+description: Something in LION doesn't work as documented.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: The shortest code that shows it, and the full error message. Use LION's small operators and data where you can, so others can run it without a dataset.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: LION version or commit, Python, torch, CUDA, the CT backend (TIGRE or tomosipo), and your OS.
+    validations:
+      required: true

@@ -1,5 +1,5 @@
 # This file is part of LION library
-# License : BSD-3
+# License : GPL-3
 #
 # Author  : Zakhar Shumaylov, Subhadip Mukherjee
 # Modifications: Ander Biguri, Zakhar Shumaylov
@@ -9,18 +9,26 @@
 from typing import Optional
 import torch
 import torch.nn as nn
-from LION.models.LIONmodel import LIONmodel, ModelInputType, ModelParams
-import LION.CTtools.ct_geometry as ct
+from LION.utils.parameter import OperatorParameters
+from LION.models.LIONmodel import LIONmodel, ModelInputType, LIONModelParameter
 import torch.nn.utils.parametrize as P
-from LION.utils.math import power_method
+from LION.utils.citation import citation
 
 
 class Positive(nn.Module):
+    """A parametrisation keeping a weight non-negative (clipped at 0), for the
+    convex layers."""
+
     def forward(self, X):
+        """``X`` clipped at 0."""
         return torch.clip(X, min=0.0)
 
 
 class ICNN_layer(nn.Module):
+    """A layer of an input-convex network: a non-negative convolution of the
+    previous layer's output plus a convolution of the input, then a convex,
+    non-decreasing activation (leaky ReLU)."""
+
     def __init__(self, channels, kernel_size=5, stride=1, relu_type="LeakyReLU"):
         super().__init__()
 
@@ -52,6 +60,8 @@ class ICNN_layer(nn.Module):
 
     def forward(self, z, x0):
 
+        """The layer's output from the previous one, ``z``, and the network's
+        input ``x0``."""
         res = self.blue(z) + self.orange(x0)
         res = self.activation(res)
         return res
@@ -60,12 +70,15 @@ class ICNN_layer(nn.Module):
 ###An L2 tern with learnable weight
 # define a network for training the l2 term
 class L2net(nn.Module):
-    def __init__(self, l2_penalty: float):
+    """``softplus(w) * ||x||^2`` per sample, with a learnable weight ``w``."""
+
+    def __init__(self, l2_penalty: float = -9.0):
         super(L2net, self).__init__()
 
         self.l2_penalty = nn.Parameter((l2_penalty) * torch.ones(1))
 
     def forward(self, x):
+        """``softplus(w) * ||x||^2`` for each image of ``x``: (B, 1)."""
         l2_term = torch.sum(x.view(x.size(0), -1) ** 2, dim=1)
         out = ((torch.nn.functional.softplus(self.l2_penalty)) * l2_term).view(
             x.size(0), -1
@@ -74,95 +87,98 @@ class L2net(nn.Module):
 
 
 class ACR(LIONmodel):
+    """Adversarial convex regulariser (Mukherjee et al., 2021): as the
+    adversarial regulariser (``AR``), but convex in the image: an input-convex
+    network plus a small learnable ``||x||^2`` term. Trained by ``ARSolver``,
+    used by ``LearnedRegularizerReconstructor``. Takes images.
+
+    ``model_parameters`` (``default_parameters()``):
+
+    - ``channels``: the channels of each layer (16);
+    - ``kernel_size``, ``stride``: the convolutions' (5, 1);
+    - ``relu_type``: the activation, "LeakyReLU" (the only convex,
+      non-decreasing one supported);
+    - ``layers``: the convex layers (5);
+    - ``l2_penalty``: the initial w of the ``softplus(w) ||x||^2`` term (-9).
+    """
+
     def __init__(
         self,
-        geometry_parameters: ct.Geometry,
-        model_parameters: Optional[ACRParams] = None,
+        operator_params: Optional[OperatorParameters] = None,
+        model_parameters: Optional[LIONModelParameter] = None,
     ):
 
-        super().__init__(model_parameters, geometry_parameters)
+        super().__init__(model_parameters, operator_params)
+        params = self.model_parameters  # defaults filled in by LIONmodel
         # First Conv
         self.first_layer = nn.Conv2d(
             in_channels=1,
-            out_channels=model_parameters.channels,
-            kernel_size=model_parameters.kernel_size,
-            stride=model_parameters.stride,
+            out_channels=params.channels,
+            kernel_size=params.kernel_size,
+            stride=params.stride,
             padding="same",
             bias=True,
         )
 
-        if model_parameters.relu_type == "LeakyReLU":
+        if params.relu_type == "LeakyReLU":
             self.first_activation = nn.LeakyReLU(negative_slope=0.2)
         else:
             raise ValueError(
                 "Only Leaky ReLU supported (needs to be a convex and monotonically nondecreasin fun)"
             )
 
-        for i in range(model_parameters.layers):
+        for i in range(params.layers):
             self.add_module(
                 f"ICNN_layer_{i}",
                 ICNN_layer(
-                    channels=model_parameters.channels,
-                    kernel_size=model_parameters.kernel_size,
-                    stride=model_parameters.stride,
-                    relu_type=model_parameters.relu_type,
+                    channels=params.channels,
+                    kernel_size=params.kernel_size,
+                    stride=params.stride,
+                    relu_type=params.relu_type,
                 ),
             )
 
         self.last_layer = nn.Conv2d(
-            in_channels=model_parameters.channels,
+            in_channels=params.channels,
             out_channels=1,
-            kernel_size=model_parameters.kernel_size,
-            stride=model_parameters.stride,
+            kernel_size=params.kernel_size,
+            stride=params.stride,
             padding="same",
             bias=False,
         )
         P.register_parametrization(self.last_layer, "weight", Positive())
 
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
-        self.L2 = L2net()
+        self.L2 = L2net(params.l2_penalty)
         self.initialize_weights()
-        self.estimate_lambda()
-        self.op_norm = power_method(self.op)
-        self.model_parameters.step_size = 1 / (self.op_norm) ** 2
+        if self.operator_params is not None:
+            self._make_operator()
 
-    # a weight initialization routine for the ICNN
+    @staticmethod
+    def _set_positive_weight(conv: nn.Conv2d, value: torch.Tensor):
+        # The weight is parametrized (clipped to be positive): write the
+        # underlying tensor, assigning to conv.weight.data has no effect.
+        conv.parametrizations.weight.original.data = value
+
     def initialize_weights(self, min_val=0.0, max_val=1e-3):
+        """Draws the non-negative weights uniformly in [``min_val``,
+        ``max_val``], as the paper does. Returns the model."""
         for i in range(self.model_parameters.layers):
             block = getattr(self, f"ICNN_layer_{i}")
-            block.blue.weight.data = min_val + (max_val - min_val) * torch.rand_like(
-                block.blue.weight.data
+            weight = block.blue.parametrizations.weight.original
+            self._set_positive_weight(
+                block.blue, min_val + (max_val - min_val) * torch.rand_like(weight)
             )
-        self.last_layer.weight.data = min_val + (max_val - min_val) * torch.rand_like(
-            self.last_layer.weight.data
-        )
-        return self
-
-    def improved_initialize_weights(self, min_val=0.0, max_val=0.001):
-        ###
-        ### This is based on a recent paper https://openreview.net/pdf?id=pWZ97hUQtQ
-        ###
-        # convex_init = ConvexInitialiser()
-        # w1, b1 = icnn[1].parameters()
-        # convex_init(w1, b1)
-        # assert torch.all(w1 >= 0) and b1.var() > 0
-        device = torch.cuda.current_device()
-        for i in range(self.model_parameters.layers):
-            block = getattr(self, f"ICNN_layer_{i}")
-            block.blue.weight.data = min_val + (max_val - min_val) * torch.rand(
-                self.model_parameters.channels,
-                self.model_parameters.channels,
-                self.model_parameters.kernel_size,
-                self.model_parameters.kernel_size,
-            ).to(device)
-        self.last_layer.weight.data = min_val + (max_val - min_val) * torch.rand_like(
-            self.last_layer.weight.data
+        weight = self.last_layer.parametrizations.weight.original
+        self._set_positive_weight(
+            self.last_layer, min_val + (max_val - min_val) * torch.rand_like(weight)
         )
         return self
 
     def forward(self, x):
-        # x = fdk(self.op, x)
-        x = self.normalise(x)
+        # its inputs are normalised by whoever calls it (the solver, the
+        # reconstructor), as for every model
+        """The regulariser's value for each image of ``x``: (B, 1)."""
         z = self.first_layer(x)
         z = self.first_activation(z)
         for i in range(self.model_parameters.layers):
@@ -170,38 +186,40 @@ class ACR(LIONmodel):
             z = layer(z, x)
 
         z = self.last_layer(z)
-        return self.pool(z).reshape(-1, 1) + self.L2(z)
+        # convex network output + learnable L2 term on the input image
+        return self.pool(z).reshape(-1, 1) + self.L2(x)
 
     @staticmethod
     def default_parameters():
+        """The paper's ACR: 5 convex layers of 16 channels, 5x5 kernels (see
+        the class)."""
         params = LIONModelParameter()
         params.channels = 16
         params.kernel_size = 5
         params.stride = 1
         params.relu_type = "LeakyReLU"
         params.layers = 5
-        params.input_type = ModelInputType.IMAGE
+        # initial value of the L2 weight before softplus (softplus(-9) ~ 1e-4)
+        params.l2_penalty = -9.0
+        params.model_input_type = ModelInputType.IMAGE
         return params
 
     @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print(
-                'MMukherjee, Subhadip and Dittmer, S{"o}ren and Shumaylov, Zakhar and Lunz, Sebastian and {"O}ktem, Ozan and Sch{"o}nlieb, Carola-Bibiane'
-            )
-            print('"Learned convex regularizers for inverse problems"')
-            print("arXiv preprint arXiv:2008.02839 (2020)")
-            print("arXiv:2008.02839 (2020).")
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where ACR comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{mukherjee2020learned,
             title={Learned convex regularizers for inverse problems},
-            author={Mukherjee, Subhadip and Dittmer, S{\"o}ren and Shumaylov, Zakhar and Lunz, Sebastian and {\"O}ktem, Ozan and Sch{\"o}nlieb, Carola-Bibiane},
+            author={Mukherjee, Subhadip and Dittmer, S{\\"o}ren and Shumaylov, Zakhar and Lunz, Sebastian and {\\"O}ktem, Ozan and Sch{\\"o}nlieb, Carola-Bibiane},
             journal={arXiv preprint arXiv:2008.02839},
             year={2020}}
-            """
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+            """,
+            mla="""
+            MMukherjee, Subhadip and Dittmer, S{\\"o}ren and Shumaylov, Zakhar and Lunz, Sebastian and {\\"O}ktem, Ozan and Sch{\\"o}nlieb, Carola-Bibiane
+            "Learned convex regularizers for inverse problems"
+            arXiv preprint arXiv:2008.02839 (2020)
+            arXiv:2008.02839 (2020).
+            """,
+        )

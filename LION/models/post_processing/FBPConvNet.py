@@ -1,17 +1,18 @@
 # This file is part of LION library
-# License : BSD-3
+# License : GPL-3
 #
 # Author  : Ander Biguri
-# Modifications: -
+# Modifications: Emilia Zabrzanska (2026): fix LIONmodel namespace references
 # =============================================================================
 
 
 from typing import Optional
 import torch
 import torch.nn as nn
-from LION.models.LIONmodel import LIONModelParameter, LIONmodel
-import LION.CTtools.ct_geometry as ct
-from LION.classical_algorithms.fdk import fdk
+from LION.models.LIONmodel import LIONModelParameter, LIONmodel, ModelInputType
+import LION.operators.ct.ct_geometry as ct
+from LION.operators.ct.fdk import fdk
+from LION.utils.citation import citation
 
 # Implementation of:
 
@@ -22,6 +23,9 @@ from LION.classical_algorithms.fdk import fdk
 
 
 class ConvBlock(nn.Module):
+    """Convolutions through the ``channels`` listed, each with batch
+    normalisation and ``relu_type`` (the last one's activation optional)."""
+
     def __init__(self, channels, relu_type="ReLU", relu_last=True, kernel_size=3):
         super().__init__()
         # input parsing:
@@ -48,6 +52,7 @@ class ConvBlock(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, x):
+        """The block's output for ``x``."""
         return self.block(x)
 
 
@@ -59,6 +64,7 @@ class Down(nn.Module):
         self.pool = nn.Sequential(nn.MaxPool2d(2))
 
     def forward(self, x):
+        """``x`` halved in size (max pooling)."""
         return self.pool(x)
 
 
@@ -88,21 +94,33 @@ class Up(nn.Module):
         self.block = nn.Sequential(*layer_list)
 
     def forward(self, x):
+        """``x`` doubled in size (transposed convolution)."""
         return self.block(x)
 
 
-class FBPConvNet(LIONmodel.LIONmodel):
+class FBPConvNet(LIONmodel):
+    """FBPConvNet (Jin et al., 2017): a U-Net that removes the artefacts of an
+    FBP reconstruction, learning the residual. This class reconstructs with FDK
+    itself, so it takes the measurements (CT only); ``FBPConvNetImage`` takes
+    the reconstruction.
+
+    ``model_parameters`` (``default_parameters()``):
+
+    - ``down_1_channels`` to ``down_4_channels``, ``latent_channels``,
+      ``up_1_channels`` to ``up_4_channels``, ``last_block``: each block's
+      channels, a list (its input, then each convolution's output);
+    - ``activation``: "ReLU", "LeakyReLU" or "None"."""
+
     def __init__(
         self,
-        geometry_parameters: ct.Geometry,
-        model_parameters: Optional[LIONmodel.LIONModelParameter] = None,
+        operator_params: ct.Geometry,
+        model_parameters: Optional[LIONModelParameter] = None,
     ):
 
-        assert (
-            geometry_parameters is not None
-        ), "Geometry parameters required for FBPConvNet."
+        if operator_params is None:
+            raise ValueError("Geometry parameters required for FBPConvNet.")
 
-        super().__init__(model_parameters, geometry_parameters)
+        super().__init__(model_parameters, operator_params)
         self._make_operator()
         # standard FBPConvNet (As per paper):
 
@@ -191,6 +209,8 @@ class FBPConvNet(LIONmodel.LIONmodel):
 
     @staticmethod
     def default_parameters():
+        """The paper's U-Net: 64 to 1024 channels over five scales (see the
+        class)."""
         params = LIONModelParameter()
         params.down_1_channels = [1, 64, 64, 64]
         params.down_2_channels = [64, 128, 128]
@@ -203,20 +223,15 @@ class FBPConvNet(LIONmodel.LIONmodel):
         params.up_4_channels = [128, 64, 64]
         params.last_block = [64, 1, 1]
         params.activation = "ReLU"
-        params.model_input_type = LIONmodel.ModelInputType.SINOGRAM
+        params.model_input_type = ModelInputType.SINOGRAM
         return params
 
     @staticmethod
-    def cite(cite_format="MLA"):
-        if cite_format == "MLA":
-            print(" Jin, Kyong Hwan, et al.")
-            print(
-                '"Deep convolutional neural network for inverse problems in imaging."'
-            )
-            print("\x1B[3mIEEE Transactions on Image Processing \x1B[0m")
-            print(" 26.9 (2017): 4509-4522.")
-        elif cite_format == "bib":
-            string = """
+    def cite(cite_format="bib"):
+        """Where FBPConvNet comes from: its citation, BibTeX ("bib") or "MLA"."""
+        return citation(
+            cite_format,
+            bib="""
             @article{jin2017deep,
             title={Deep convolutional neural network for inverse problems in imaging},
             author={Jin, Kyong Hwan and McCann, Michael T and Froustey, Emmanuel and Unser, Michael},
@@ -226,14 +241,19 @@ class FBPConvNet(LIONmodel.LIONmodel):
             pages={4509--4522},
             year={2017},
             publisher={IEEE}
-            }"""
-            print(string)
-        else:
-            raise AttributeError(
-                'cite_format not understood, only "MLA" and "bib" supported'
-            )
+            }
+            """,
+            mla="""
+             Jin, Kyong Hwan, et al.
+            "Deep convolutional neural network for inverse problems in imaging."
+            IEEE Transactions on Image Processing 
+             26.9 (2017): 4509-4522.
+            """,
+        )
 
     def forward(self, x):
+        """The reconstructions of the sinograms ``x``: FDK plus the network's
+        residual."""
         B, C, W, H = x.shape
 
         image = fdk(x, self.op)

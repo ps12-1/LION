@@ -1,0 +1,189 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri
+# =============================================================================
+"""LION's core (operators, classical algorithms, models, solvers base) must import
+without the CT backends (TIGRE, tomosipo/astra), so the pure-torch parts can be
+used on any machine.
+Importing must also not touch CUDA (checked by making every CUDA query fail),
+nor need LION_DATA_PATH (it is unset), nor load matplotlib or the optional
+backends; a missing backend says what is missing when it is needed.
+
+Everything runs in one fresh interpreter per check (starting Python and torch
+is the slow part).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+MODULES = [
+    "LION.operators",
+    "LION.classical_algorithms",
+    "LION.operators.ct.ct_utils",
+    "LION.models.LIONmodel",
+    "LION.models.CNNs.dncnn",
+    "LION.models.CNNs.drunet",
+    "LION.models.CNNs.UNets.Unet",
+    "LION.models.post_processing.cFBPConvNet",
+    "LION.reconstructors",
+    "LION.optimizers.LIONsolver",
+    "LION.optimizers.SupervisedSolver",
+    "LION.optimizers.EquivariantSolver",
+    "LION.optimizers.AdversarialRegularizerSolver",
+    "LION.optimizers.Noisier2InverseSolver",
+    "LION.optimizers.Proj2ProjSolver",
+    "LION.models.iterative_unrolled.LG",
+    "LION.models.iterative_unrolled.LPD",
+    "LION.models.iterative_unrolled.cLPD",
+    "LION.models.learned_fbp.DeepFBP",
+    "LION.models.learned_fbp.DeepFusionBP",
+    "LION.models.learned_fbp.FusionFBP",
+    "LION.experiments.ct_experiments",
+    "LION.evaluation",
+    "LION.package",
+]
+
+# a call that needs a backend, and what its error must say
+CALLS = {
+    "from LION.operators.ct import fdk; fdk(torch.zeros(1, 2, 3), Geometry.default_parameters())": "CT backend",
+    "from LION.operators.ct import sirt; sirt(torch.zeros(1, 2, 3), Geometry.default_parameters(), 2)": "CT backend",
+    "from LION.operators.ct import CTProjectionOp; CTProjectionOp(Geometry.default_parameters())": "TIGRE CT backend",
+    "from LION.operators.ct import CTProjectionOp; CTProjectionOp(Geometry.default_parameters(), backend='tomosipo')": "tomosipo CT backend",
+    "from LION.operators.Operator import _mrpro_linear_op; _mrpro_linear_op()": "MRI backend (mrpro)",
+    "from LION.operators.pcm.WalshHadamard2D import fwht; fwht(torch.zeros(4))": "spyrit",
+}
+
+# Setting a sys.modules entry to None makes any later import of it fail.
+NO_BACKENDS = """
+import json, sys, traceback
+for name in ("tigre", "tigre.utilities", "tigre.utilities.geometry",
+             "tigre.utilities.pytorch_bindings", "tomosipo",
+             "tomosipo.torch_support", "ts_algorithms", "astra", "mrpro", "spyrit"):
+    sys.modules[name] = None
+import torch
+"""
+
+
+def run_isolated(code):
+    """Run code in a fresh interpreter without the CT backends, the optional ones
+    and LION_DATA_PATH; return what it prints as JSON."""
+    environment = {k: v for k, v in os.environ.items() if k != "LION_DATA_PATH"}
+    result = subprocess.run(
+        [sys.executable, "-c", NO_BACKENDS + textwrap.dedent(code)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def import_errors():
+    """{module: traceback or None}, imported one after another in one interpreter."""
+    return run_isolated(
+        f"""
+        def _no_cuda(*args, **kwargs):
+            raise RuntimeError("CUDA queried at import time")
+        torch.cuda.current_device = _no_cuda
+        errors = {{}}
+        for module in {MODULES!r}:
+            try:
+                __import__(module)
+                errors[module] = None
+            except Exception:
+                errors[module] = traceback.format_exc()
+        print(json.dumps(errors))
+        """
+    )
+
+
+@pytest.fixture(scope="module")
+def missing_backend_errors():
+    """{call: ImportError message or None} for CT functions called without the
+    CT backends."""
+    return run_isolated(
+        f"""
+        from LION.operators.ct.ct_geometry import Geometry
+        errors = {{}}
+        for call in {list(CALLS)!r}:
+            try:
+                exec(call)
+                errors[call] = None
+            except ImportError as e:
+                errors[call] = str(e)
+        print(json.dumps(errors))
+        """
+    )
+
+
+def test_imports_without_ct_backends(import_errors):
+    failed = {module: error for module, error in import_errors.items() if error}
+    assert failed == {}, "\n".join(failed.values())
+
+
+# Modules that others import early: each must import first, on its own (an
+# import cycle shows only when the cycle's module is imported first).
+FIRST_IMPORTS = [
+    "LION.utils.math",
+    "LION.utils.spec",
+    "LION.operators.ct.ct_geometry",
+    "LION.operators.pcm",
+    "LION.models.iterative_unrolled.LPD",
+    "LION.optimizers.LIONsolver",
+]
+
+
+def test_imports_first_on_its_own():
+    for module in FIRST_IMPORTS:
+        error = run_isolated(
+            f"""
+            import traceback
+            try:
+                __import__({module!r})
+                print(json.dumps(None))
+            except Exception:
+                print(json.dumps(traceback.format_exc()))
+            """
+        )
+        assert error is None, error
+
+
+def test_backends_say_what_is_missing(missing_backend_errors):
+    for call, says in CALLS.items():
+        message = missing_backend_errors[call]
+        assert message is not None, f"no ImportError raised by {call}"
+        assert says in message, call
+
+
+# torchvision is not used by LION; mrpro (MRI) and spyrit (Walsh-Hadamard) are
+# backends, imported on first use like tomosipo. Optimizers that need tomosipo
+# at import time are left out (they fail at import without it).
+LIGHT_MODULES = MODULES + [
+    "LION.optimizers.Noisier2InverseSolver",
+    "LION.optimizers.Noise2InverseSolver",
+    "LION.metrics.haarpsi",
+]
+
+
+def test_import_does_not_load_heavy_backends():
+    loaded = run_isolated(
+        f"""
+        for module in {LIGHT_MODULES!r}:
+            try:
+                __import__(module)
+            except ImportError:
+                pass  # e.g. tomosipo missing: not what this test checks
+        print(json.dumps([m for m in ("torchvision", "sympy", "matplotlib")
+                          if m in sys.modules]))
+        """
+    )
+    assert loaded == []

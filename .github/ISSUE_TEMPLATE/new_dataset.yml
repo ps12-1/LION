@@ -1,0 +1,36 @@
+name: New dataset
+description: Propose a CT dataset for LION.
+title: "New dataset: "
+labels: ["area: datasets"]
+body:
+  - type: input
+    id: source
+    attributes:
+      label: Where it is
+      description: A link to the data and to its paper.
+    validations:
+      required: true
+  - type: input
+    id: licence
+    attributes:
+      label: Licence and access
+      description: Its licence, and whether downloading needs an agreement. This decides whether LION can offer a mini version.
+    validations:
+      required: true
+  - type: textarea
+    id: content
+    attributes:
+      label: What it has
+      description: Measured or simulated; 2D or 3D; the geometry (fan, parallel, cone, helical); doses or modes; the size; the number of subjects; any annotations.
+    validations:
+      required: true
+  - type: textarea
+    id: problems
+    attributes:
+      label: The problems it would give
+      description: Which of LION's experiments (low dose, sparse view, limited angle) it can provide, and anything new.
+  - type: textarea
+    id: preprocessing
+    attributes:
+      label: Preparation
+      description: What is needed to go from the download to sinograms and targets (formats, rebinning, calibration), and how to check it against the dataset's own reconstructions.

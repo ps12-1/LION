@@ -1,4 +1,9 @@
-import argparse
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri, Emilien Valat
+# =============================================================================
 from typing import Dict
 from pathlib import Path
 import shutil
@@ -13,6 +18,7 @@ from LION.utils.paths import DETECT_PATH, DETECT_PROCESSED_DATASET_PATH
 
 
 def format_slice_index(index: int) -> str:
+    """A slice number as 2DeteCT writes it: 7 -> "slice00007"."""
     str_index = str(index)
     while len(str_index) < 5:
         str_index = "0" + str_index
@@ -20,6 +26,7 @@ def format_slice_index(index: int) -> str:
 
 
 def format_mode_index(index: int) -> str:
+    """A mode number as 2DeteCT writes it: 1 -> "mode1"."""
     return f"mode{index}"
 
 
@@ -90,6 +97,9 @@ def write_settings(settings_out_file_path: Path):
 
 
 def correct_detector_shift(sinogram, slice_index, settings: Dict):
+    """``sinogram`` shifted along the detector by the correction of the
+    detector it was measured with (from ``slice_index``), as the 2DeteCT
+    paper's reconstruction scripts do."""
     detector_correction = settings["detector"]["correction"]
     detector_pixel_physical_size = settings["detector"]["pixel_physical_size_reference"]
 
@@ -113,6 +123,14 @@ def correct_detector_shift(sinogram, slice_index, settings: Dict):
     return sinogram
 
 
+def processed_file_names(mode_index: int) -> list:
+    """The files pre_process_slice writes in a mode folder."""
+    names = ["sinogram.npy", "dark.npy", "flat.npy", "reconstruction.npy"]
+    if mode_index == 2:
+        names.append("segmentation.npy")
+    return names
+
+
 def pre_process_slice(
     settings: Dict,
     slice_index: int,
@@ -121,16 +139,24 @@ def pre_process_slice(
     processed_folder_path: Path,
 ):
     """
-    pre_process_slice applies the right sinogram correction as a pre_processing step to avoid doing it at runtime
+    pre_process_slice applies the right sinogram correction as a pre_processing step to avoid doing it at runtime.
+
+    A mode folder is skipped only if it has all its files (sinogram, dark,
+    flat, reconstruction, and segmentation in mode2). Otherwise it is made
+    again, so a run stopped halfway through a folder is completed by running
+    the script again.
     """
     ### Initialisation: formatting indices from (int) to (str) and defining the path to the mode's folder
     formatted_slice_index = format_slice_index(slice_index)
     formatted_mode = format_mode_index(mode_index)
-    ### Existence check: pass if folder exists
+    ### Existence check: pass if the folder has all its files
     folder_savepath = processed_folder_path.joinpath(
         f"{formatted_slice_index}/{formatted_mode}"
     )
-    if folder_savepath.is_dir():
+    if all(
+        folder_savepath.joinpath(name).is_file()
+        for name in processed_file_names(mode_index)
+    ):
         print(f"{folder_savepath} already exists, passing...")
         return
 

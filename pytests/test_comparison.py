@@ -1,0 +1,214 @@
+# =============================================================================
+# This file is part of LION library
+# License : GPL-3
+#
+# Author  : Ander Biguri
+# =============================================================================
+"""Comparing reconstruction methods (LION.evaluation.Comparison): the baseline
+row, names, the checks from the models' records (leakage by patient, another
+problem, other code, methods that can't be checked), tables. On CPU: models
+take their input directly (sinogram-domain)."""
+
+import os
+import tempfile
+import warnings
+
+os.environ.setdefault("LION_DATA_PATH", tempfile.gettempdir())
+
+import pytest  # noqa: E402
+import torch  # noqa: E402
+from torch.utils.data import DataLoader, Subset  # noqa: E402
+
+from LION.operators.ct.ct_geometry import Geometry
+from LION.data_loaders.LIONDataset import LIONDataset  # noqa: E402
+from LION.evaluation import (  # noqa: E402
+    Comparison,
+    Evaluation,
+)
+from LION.experiments import ct_experiments  # noqa: E402
+from LION.operators import Operator
+from pytests.helpers import ImageMatrixOp  # noqa: E402
+from pytests.test_evaluation import as_is, make_solver, model  # noqa: E402
+
+pytestmark = [
+    pytest.mark.filterwarnings("ignore:.*Expected '(dataset|training)'"),
+    pytest.mark.filterwarnings("ignore:.*can't be written as a spec"),
+]
+
+PATIENTS = {"train": [0, 1, 2, 3], "validation": [4], "test": [5, 6]}
+
+
+class Slices(LIONDataset):
+    """Two slices per patient, the patients split by ``mode`` (as LIDC-IDRI's
+    are): noisy slices (measurements) and clean ones (targets)."""
+
+    def __init__(self, mode="test", noise=0.1, size=8):
+        self.mode, self.noise, self.size = mode, noise, size
+        self.patients = PATIENTS[mode]
+        self.noisy, self.clean = [], []
+        for patient in self.patients:
+            g = torch.Generator().manual_seed(patient)
+            for _ in range(2):
+                clean = torch.rand(1, size, size, generator=g)
+                self.clean.append(clean)
+                self.noisy.append(clean + noise * torch.randn(clean.shape, generator=g))
+
+    def __len__(self):
+        return len(self.clean)
+
+    def __getitem__(self, i):
+        return self.noisy[i], self.clean[i]
+
+    def sample_ids(self):
+        return [f"p{p}/slice_{s}" for p in self.patients for s in range(2)]
+
+    def sample_groups(self):
+        return [f"p{p}" for p in self.patients for _ in range(2)]
+
+
+def doubling(y, operator):
+    return 2 * y
+
+
+@pytest.fixture
+def no_ct(monkeypatch):
+    monkeypatch.setattr(Geometry, "make_operator", lambda self: None)
+
+
+def evaluation(folder, **kwargs):
+    kwargs.setdefault("dataset", Slices("test"))
+    return Evaluation(save_folder=folder / "results", device="cpu", **kwargs)
+
+
+def trained(folder, data, validation=None, name="model", seed=0):
+    """A model trained (1 epoch) on ``data``, saved as ``folder/name``."""
+    solver = make_solver(m=model(seed))
+    solver.set_training(DataLoader(data, batch_size=2))
+    if validation is not None:
+        solver.set_validation(DataLoader(validation, batch_size=2), 1)
+    solver.set_saving(folder, name)
+    solver.train(1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        solver.save_final_results()
+    return folder / name
+
+
+# --------------------------------------------------------------------------
+# Running
+
+
+def test_the_baseline_comes_first(no_ct, tmp_path):
+    path = trained(tmp_path, Slices("train"), Slices("validation"))
+    comparison = Comparison(evaluation(tmp_path), [path, as_is], baseline=doubling)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing to warn about
+        records = comparison.run()
+    assert list(records) == ["doubling", "model", "as_is"]
+    assert comparison.records is records
+    lines = comparison.table().splitlines()
+    assert [line.split("|")[1].strip() for line in lines[2:]] == list(records)
+    assert "\\toprule" in comparison.table("latex")
+
+    op = Invertible(torch.eye(64), (1, 8, 8))
+    by_operator = Comparison(evaluation(tmp_path, operator=op), [as_is])
+    assert list(by_operator.named_methods()) == ["inverse_reconstruction", "as_is"]
+    by_experiment = Comparison(
+        Evaluation(Problem(), operator=op, save_folder=None, device="cpu"), [as_is]
+    )
+    assert list(by_experiment.named_methods()) == ["doubling", "as_is"]
+    none = Comparison(evaluation(tmp_path, operator=op), [as_is], baseline=False)
+    assert list(none.named_methods()) == ["as_is"]
+    assert ct_experiments.Experiment.baseline(None) is None  # FDK, the modality's
+
+
+class Invertible(ImageMatrixOp):
+    """An operator whose default reconstruction is its inverse."""
+
+    default_reconstruction_fn = Operator.default_reconstruction_fn
+
+    def inverse(self, y):
+        return y
+
+
+class Problem:
+    """A stand-in experiment with its own baseline."""
+
+    def get_dataset(self, split):
+        return Slices(split)
+
+    def baseline(self):
+        return doubling
+
+
+# --------------------------------------------------------------------------
+# Leakage
+
+
+def test_a_model_trained_on_the_test_data_is_an_error(no_ct, tmp_path):
+    path = trained(tmp_path, Slices("test"))
+    with pytest.raises(
+        ValueError, match=r"model was trained on 2 of the test data's groups: p5, p6"
+    ):
+        Comparison(evaluation(tmp_path), [path], baseline=False).run()
+
+    # Trained on one slice of a patient, tested on another: an error.
+    path = trained(tmp_path, Subset(Slices("test"), [0]))
+    test = evaluation(tmp_path, samples=["p5/slice_1"])
+    with pytest.raises(
+        ValueError, match=r"trained on 1 of the test data's groups: p5\n"
+    ):
+        Comparison(test, [path], baseline=False).check()
+
+    path = trained(tmp_path, Slices("train"), validation=Slices("test"))
+    with pytest.raises(ValueError, match="model was validated on"):
+        Comparison(evaluation(tmp_path), [path], baseline=False).check()
+
+    path = trained(tmp_path, Slices("train", noise=0.3))
+    comparison = Comparison(evaluation(tmp_path), [path], baseline=False)
+    (note,) = comparison.check()
+    assert "another problem" in note and "dataset.noise: 0.3 (test: 0.1)" in note
+    with pytest.warns(UserWarning, match="another problem"):
+        comparison.run()
+
+
+# --------------------------------------------------------------------------
+# Reconstructors: checked and recorded through their model's file
+
+
+def fbs(model):
+    from LION.reconstructors import PnP
+    from pytests.helpers import ScaleOp
+
+    parameters = PnP.default_parameters("FBS")
+    parameters.max_iter = 2
+    return PnP(ScaleOp(1.0, (1, 8, 8)), model, parameters)
+
+
+def loaded(path):
+    from LION.models.LIONmodel import LIONmodel
+
+    return LIONmodel.load(path, supress_warnings=True)[0]
+
+
+def test_a_reconstructor_is_saved_and_made_again(no_ct, tmp_path):
+    path = trained(tmp_path, Slices("train"))
+    made = Comparison(
+        evaluation(tmp_path),
+        {"pnp": fbs(loaded(path)), "pnp_as_is": fbs(as_is_image)},
+        baseline=False,
+    )
+    folder = made.save(tmp_path / "paper")
+    again = Comparison.instantiate(
+        folder,
+        allow=["pytests."],
+        evaluation_arguments={"save_folder": tmp_path / "results", "device": "cpu"},
+    )
+    assert again.methods["pnp"].model.source_file == path
+    assert again.methods["pnp_as_is"].model is as_is_image
+    assert again.table() == made.table()  # the same methods: results read again
+
+
+def as_is_image(x):
+    """A prior that changes nothing."""
+    return x

@@ -1,11 +1,11 @@
 [build-system]
 requires = ["setuptools>=42", "wheel", "setuptools-git-versioning>=2.0,<3"]
-build-backend = "setuptools.build_meta:__legacy__"
+build-backend = "setuptools.build_meta"
 
 [tool.setuptools-git-versioning]
 count_commits_from_version_file = true
 enabled = true
-version_file = "src/LION/VERSION"
+version_file = "LION/VERSION"
 template = "{tag}{env:LIONVERSIONSUFFIX:''}"
 dev_template = "{tag}{env:LIONVERSIONSUFFIX:''}"
 dirty_template = "{tag}+dirty{sha}"
@@ -13,54 +13,102 @@ dirty_template = "{tag}+dirty{sha}"
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.packages.find]
+include = ["LION*"]  # not scripts/, demos/, pytests/ or misc/
+
 [tool.setuptools.package-data]
 "LION" = ["VERSION"]
 
 [project]
 name = "LION"
-description = ""
+description = "Tomographic tools for AI-driven reconstruction"
+authors = [{ name = "Ander Biguri", email = "ander.biguri@gmail.com" }]
+keywords = ["CT", "AI"]
 readme = "README.md"
-requires-python = ">=3.9, <3.13"  # Python 3.13 and later no longer supports numpy 1.x which might be needed
-license = { file = "LICENSE" }
+requires-python = ">=3.11, <3.15"  # 3.11-3.14: the Pythons TIGRE has wheels for (3.10's end of life was Oct 2026); tested on CPU with 3.13 and 3.14 (numpy 2.4)
+license = { file = "LICENSE.txt" }
 dynamic = ["version"]
 dependencies = [
-    # IMPORTANT: astra-toolbox needs to be installed with conda first!
-    # While astra-tool is available on pip, it is recommended to install it via conda due to better compatibility with CUDA and system libraries.
-    # Installing from pip requires the user to explicitly set up the CUDA runtime libraries which makes cross-platform installation more difficult.
-    # tomosipo supports numpy 2.x starting from 0.7.0 (not available on conda yet)
-    "tomosipo @ git+https://github.com/ahendriksen/tomosipo.git@v0.7.0",  # will include pytorch 2.4.1? But the actual torch installed is the latest 2.9.0
-    # Note: in tomosipo's setup.py, the requirements are 'astra-toolbox>=2.0,!=2.3.0', 'numpy>=1.21'
-    
-    "ts_algorithms @ git+https://github.com/ahendriksen/ts_algorithms.git",  # release v0.1.0 is missing `nag_ls` so we install the latest version directly from main branch.
-    # Note: ts_algorithms doesn't specify any requirements in its setup.py so we need to make sure the dependencies are installed ourselves.
-    # The main dependency is tomosipo which in turns depends on astra-toolbox.
-    
+    # TIGRE, LION's default CT backend (LION/operators/ct/_tigre.py: TIGRE_VERSION).
+    # Not on PyPI (`pip install tigre` is another package): TIGRE's own prebuilt
+    # wheels from its GitHub releases, which bundle the CUDA runtime (no CUDA
+    # toolkit or compiler needed; an NVIDIA driver to run), for Linux x86-64 and
+    # ARM64 (Grace Hopper/Blackwell, not Jetson) and Windows x86-64. TIGRE also
+    # has Python 3.15 wheels; LION's numpy<2.5 and torchvision don't yet.
+    # Elsewhere (macOS) it isn't installed; it can be built from source with the
+    # CUDA toolkit: pip install "tigre @ git+https://github.com/CERN/TIGRE.git@v3.3.3"
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.11'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.11'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp311-cp311-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.11'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp312-cp312-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.12'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.13'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.13'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp313-cp313-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.13'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.14'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl ; sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.14'",
+    "tigre @ https://github.com/CERN/TIGRE/releases/download/v3.3.3/tigre-3.3.3-cp314-cp314-win_amd64.whl ; sys_platform == 'win32' and platform_machine == 'AMD64' and python_version == '3.14'",
+
+    # Also in env_base.yml, so conda installs it rather than pip:
+    "numpy>=2,<2.5",  # numpy 2 (TIGRE's wheels are built with it); 2.5 and above break spgl1 0.0.3 (currently latest version)
+
     # The followings are currently set to prefer newer versions (make sure they don't conflict with the ones above)
-    "deepinv",  # pretrained DRUNet
-    "h5py",
-    "imageio",
-    "kornia",  # LION/optimizers/GaussianDenoiserSolver.py
-    "lightning",
-    "matplotlib",
-    "numpy",
-    "opencv-python",
-    "pandas",
-    "pillow",
-    "pydicom",
-    "pylidc",
-    "scikit-image",
-    "scipy",
-    "spyrit",  # Fast Walsh-Hadamard Transform
-    "tifffile",
-    "torch",
-    "torchdiffeq",
-    "torchmetrics",
-    "torchvision",
+    # Most libraries are installed by conda (env_base.yml), see #181. For a pip-only
+    # install use the `standalone` extra below: pip install ".[standalone]"
+    # Libraries that depend on torch are installed here, by pip, after torch (README):
+    # from conda they would bring a second, CPU-only pytorch (and MKL) into the env.
+    "mrpro",  # MRI backend, imported on use (import_optional, in LION/operators/Operator.py)
+    "pylidc",  # LION/data_loaders/LIDC_IDRI/pre_process_lidc_idri.py
+    "spyrit",  # Fast Walsh-Hadamard Transform, imported on use (import_optional, in LION/operators/pcm/)
+    "torchdiffeq",  # LION/models/post_processing/cFBPConvNet.py, iterative_unrolled/cLPD.py
     "tqdm",
-    "wandb",
+    # Not dependencies since October 2026, as LION does not import them:
+    # mlflow, ptwt, pytorch-wavelets, rich, tyro (none used); piq (tests only,
+    # see `tests`); jaxtyping (one example script, see `examples`).
 ]
 
+
+[project.urls]
+Homepage = "https://cat-imaging.github.io/LION/"
+Documentation = "https://cat-imaging.github.io/LION/"
+Source = "https://github.com/cat-imaging/LION"
+Issues = "https://github.com/cat-imaging/LION/issues"
+Changelog = "https://github.com/cat-imaging/LION/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
+# Everything else LION modules import. These normally come from conda
+# (env_base.yml); this extra is for pip-only installs (and CI). Install torch and
+# torchvision for your CUDA version first (README).
+standalone = [
+    "imageio",  # LION/data_loaders/2deteCT
+    "matplotlib",  # LION/evaluation/figures.py
+    "pandas",  # LION/data_loaders/deteCT.py
+    "PyWavelets",  # Wavelet transforms for Numpy, LION/operators/Wavelet2D.py
+    "scikit-image",  # LION/metrics
+    "scipy",
+    "spgl1",  # SPGL1 solver, imported by LION.classical_algorithms
+    "tifffile",  # imageio reads the TIFF files of 2DeteCT and walnuts with it
+    "torch>=2.6",  # LION loads model files with weights_only=True, unsafe before 2.6 (CVE-2025-32434)
+    "torchvision",  # not imported by LION, but required by mrpro and spyrit
+]
+# The optional tomosipo CT backend (CTProjectionOp(..., backend="tomosipo")):
+# tomosipo and ts_algorithms, which LION doesn't maintain. They need ASTRA
+# (astra-toolbox), from conda first (README), and pip <= 25.2 (pip 25.3 dropped
+# the `setup.py install` they use).
+tomosipo = [
+    "tomosipo @ git+https://github.com/ahendriksen/tomosipo.git@v0.7.0",  # 0.7.0: numpy 2
+    "ts_algorithms @ git+https://github.com/ahendriksen/ts_algorithms.git",  # main: v0.1.0 has no nag_ls
+]
+# Used by some example scripts only (scripts/example_scripts)
+examples = [
+    "deepinv",  # PnP_ADMM.py, photocurrent_mapping.py: pretrained DRUNet
+    "jaxtyping",  # photocurrent_mapping.py
+    "torchmetrics",  # photocurrent_mapping.py
+]
+codestyle = [
+    "jaxtyping",
+]
 tests = [
     "coverage",
     "codecov",
@@ -68,18 +116,17 @@ tests = [
     "pytest",
     "pytest-cov",
     "pytest-xdist",
+    "piq",  # reference HaarPSI in pytests/test_metrics.py
 ]
 docs = [
-    "LION[notebooks]",
-    "sphinx>=8.1, <8.2",
-    "sphinx_rtd_theme>=3.0, <3.1",
-    "sphinx-pyproject>=0.3, <0.4",
-    "myst-nb>=1.2, <1.3",
-    "sphinx-mathjax-offline<0.1",
-    "sphinx_github_style>=1.2, <1.3",
-    "sphinx-autodoc-typehints>=3, <3.1",
-    "sphinx-copybutton>=0.5, <0.6",
-    "sphinx-last-updated-by-git>=0.3, <0.4",
+    # the documentation site (docs/): sphinx-build -b html docs docs/_build/html
+    "sphinx>=8.1, <9",
+    "furo",
+    "sphinx-gallery>=0.19",
+    "sphinx-copybutton",
+    "myst-parser>=4",  # Markdown pages (metadata.md)
+    "matplotlib",
+    "ghp-import",  # utils/publish_docs.sh
 ]
 notebooks = [
     "ipykernel",
@@ -87,18 +134,26 @@ notebooks = [
     "jupytext",
     "cmap",
 ]
-dev = ["LION[tests, docs]"]
+ci = [
+    "pre-commit",
+]
+dev = ["LION[tests, docs, ci, examples]"]
 
 # PyTest section
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["pytests"]  # not "tests": tomosipo installs a top-level `tests` package
 filterwarnings = [
     "error",
     "ignore:Anomaly Detection has been enabled:UserWarning",                   # torch.autograd
     "ignore:.*In the future, this object will be coerced as if it was first converted using.*:FutureWarning", # numpy 1.2
+    "ignore:pkg_resources is deprecated as an API:UserWarning",  # ignore warning when importing pytorch_wavelets (if not tests will fail)
+    "ignore:Deprecated call to `pkg_resources.declare_namespace:DeprecationWarning",  # ignore warning when importing pytorch_wavelets (if not tests will fail)
 ]
-addopts = "-n auto --dist loadfile --maxprocesses=8"
-markers = ["cuda : Tests only to be run when cuda device is available"]
+markers = [
+    "cuda : Tests only to be run when cuda device is available",  # Add argument `-m "not cuda"` to the `pytest` command line to skip tests with this marker
+    "tomosipo : Tests that need tomosipo/astra; skipped automatically when tomosipo cannot be imported",
+    "tigre : Tests that need TIGRE with CUDA; skipped automatically when TIGRE cannot be imported or no CUDA device is available",
+]
 
 # MyPy section
 [tool.mypy]
@@ -120,9 +175,12 @@ module = [
 ignore_missing_imports = true
 
 [tool.ruff]
-line-length = 120
+line-length = 88
 extend-exclude = ["__init__.py"]
 exclude = ["docs/**"]
+
+[tool.black]
+line-length = 88
 
 [tool.ruff.lint]
 select = [
@@ -132,6 +190,7 @@ select = [
     "C4",  # flake8-comprehensions
     "COM", # flake8-commas
     "D",   # pydocstyle
+    "DOC", # ???
     "E",   # pycodestyle errors
     "F",   # Pyflakes
     "FA",  # flake8-future-annotations
@@ -159,12 +218,21 @@ extend-select = [
     "BLE001", #  blind exception
     "D107",   #  missing docstring in __init__
     "D417",   #  undocumented-parameter
+    "DOC102", # documented parameter is not in the function signature
 ]
 ignore = [
     "N999",   #  invalid module name
     "COM812", #  missing-trailing-comma (conflict with formatter)
     "SIM108", #  if-else-block-instead-of-if-exp
     "A005",   #  stdlib-module-shadowing
+    "D205",   #  blank-line-before-class-docstring
+    "D400",   #  first-line-summary-ending-with-period
+    "D401",   #  first-line-should-be-in-imperative-mood
+    "N802",   #  function name should be lowercase
+    "N803",   #  argument name should be lowercase
+    "N806",   #  variable in function should be lowercase
+    "F401",   #  unused-import
+    "D202",  #  No blank lines allowed after function docstring
 ]
 
 [tool.ruff.lint.isort]
@@ -173,13 +241,15 @@ split-on-trailing-comma = false
 
 [tool.ruff.lint.flake8-quotes]
 docstring-quotes = "double"
-inline-quotes = "single"
+inline-quotes = "double"
+multiline-quotes = "double"
 
 [tool.ruff.lint.pydocstyle]
-convention = "numpy"
+convention = "google"
+# convention = "numpy"
 
 [tool.ruff.format]
-quote-style = "single"
+quote-style = "double"
 skip-magic-trailing-comma = false
 
 [tool.typos.default]
